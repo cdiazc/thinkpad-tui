@@ -2778,7 +2778,7 @@ def draw(scr, s):
         help_bar(scr, h, (("Tab", "tab"), *pick, ("Enter", "choose picture"), ("v", "view"),
                           ("q", "quit")))
     else:
-        last = ("s", "share") if s.tab == 2 and s.view[2]["section"] == 0 else ("r", "search")
+        last = ("s", "QR") if s.tab == 2 and s.view[2]["section"] == 0 else ("r", "search")
         help_bar(scr, h, (("Tab", "tab"), (G["lr"], "section"), (G["ud"], "select"),
                           ("Enter", "connect"), ("p", "on/off"), last, ("q", "quit")))
     scr.refresh()
