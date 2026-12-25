@@ -1,0 +1,1637 @@
+#!/usr/bin/env python3
+"""
+thinkpad-tui — panel en terminal para el ThinkPad L490 con Arch Linux.
+
+Pestañas
+  1 Sistema    brillo · volumen · perfil de CPU · ventilador · batería · procesador
+  2 Bluetooth  dispositivos memorizados y búsqueda de nuevos   (bluetoothctl)
+  3 Wi-Fi      redes guardadas y búsqueda de nuevas            (NetworkManager)
+
+Dependencias:  brightnessctl  wireplumber  bluez  bluez-utils  networkmanager
+Opcional:      power-profiles-daemon   → perfil de CPU sin sudo
+
+Ventilador: thinkpad_acpi trae el control apagado. Para activarlo:
+    echo "options thinkpad_acpi fan_control=1" | sudo tee /etc/modprobe.d/thinkpad_acpi.conf
+y reinicia. Cambiar el nivel pide sudo. Si la CPU llega a 85 °C con un nivel
+manual bajo, el panel intenta devolver el ventilador a «auto».
+
+Teclas:  Tab / 1 2 3 pestaña   ↑↓ elegir   ←→ ajustar o sección   Enter conectar
+         m silenciar   p encender/apagar   r buscar   q salir
+Entorno: BTUI_STEP=5 (paso en %)   BTUI_BACKLIGHT=intel_backlight
+"""
+
+import contextlib
+import curses
+import glob
+import locale
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+STEP = int(os.environ.get("BTUI_STEP", "5"))
+BRIGHT_MIN = 1            # nunca a 0 %: en el L490 eso apaga el panel
+FAN_SAFE_TEMP = 85        # °C a partir de los que se fuerza el ventilador a auto
+TABS = ("Sistema", "Bluetooth", "Wi-Fi")
+
+G = dict(full="█", empty="█", empty_nc="░", spark="▁▂▃▄▅▆▇█", sig="▂▄▆█",
+         spin="⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏", sel="▶", logo="◆", bolt="↯", dot="·", sep="─",
+         on="●", off="○", bullet="•", box="┌┐└┘─│", ud="↑↓", lr="←→")
+ASCII_G = dict(full="#", empty="-", empty_nc="-", spark="_.-=#", sig=".oO#",
+               spin="|/-\\", sel=">", logo="*", bolt="+", dot="-", sep="-",
+               on="*", off="o", bullet="*", box="++++-|", ud="^v", lr="<>")
+
+ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+# ---------------------------------------------------------------- utilidades
+
+def run(*cmd, timeout=5, input=None):
+    io = dict(input=input) if input is not None else dict(stdin=subprocess.DEVNULL)
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **io)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def ok(p):
+    return p is not None and p.returncode == 0
+
+
+def first_err(p, default="error"):
+    if p is None:
+        return default
+    lines = (p.stderr or p.stdout or "").strip().splitlines()
+    return (lines[0] if lines else default)[:80]
+
+
+def read_str(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def read_int(path):
+    try:
+        return int(read_str(path))
+    except (TypeError, ValueError):
+        return None
+
+
+def clamp(v, lo, hi):
+    return max(lo, min(hi, int(round(v))))
+
+
+def clean(text):
+    """Quita caracteres de control (un SSID raro no debe romper la pantalla)."""
+    return "".join(c if c.isprintable() else "?" for c in text)
+
+
+def step_choice(opts, cur, delta):
+    i = opts.index(cur) if cur in opts else (-1 if delta > 0 else len(opts))
+    j = max(0, min(len(opts) - 1, i + delta))
+    return None if j == i else opts[j]
+
+
+# ---------------------------------------------------------------- brillo
+
+class Backlight:
+    BASE = "/sys/class/backlight"
+
+    def __init__(self):
+        self.name = os.environ.get("BTUI_BACKLIGHT") or self._detect()
+        self.pct = None
+
+    def _detect(self):
+        try:
+            names = os.listdir(self.BASE)
+        except OSError:
+            return None
+        names.sort(key=lambda n: (n.startswith("acpi_video"), n))
+        return names[0] if names else None
+
+    def _path(self, f):
+        return os.path.join(self.BASE, self.name, f)
+
+    def read(self):
+        if not self.name:
+            return
+        cur, mx = read_int(self._path("brightness")), read_int(self._path("max_brightness"))
+        self.pct = round(100 * cur / mx) if cur is not None and mx else None
+
+    def set(self, pct):
+        if not self.name:
+            return "no hay pantalla con brillo ajustable"
+        pct = clamp(pct, BRIGHT_MIN, 100)
+        err = None
+        if shutil.which("brightnessctl"):
+            p = run("brightnessctl", "-q", "-d", self.name, "set", f"{pct}%")
+            if not ok(p):
+                err = first_err(p)
+        else:
+            try:
+                mx = read_int(self._path("max_brightness")) or 0
+                with open(self._path("brightness"), "w") as f:
+                    f.write(str(round(mx * pct / 100)))
+            except OSError:
+                err = "instala brightnessctl:  sudo pacman -S brightnessctl"
+        self.read()
+        return err
+
+
+# ---------------------------------------------------------------- volumen
+
+class Volume:
+    def __init__(self):
+        if shutil.which("wpctl"):
+            self.kind, self.desc = "wpctl", "PipeWire · salida por defecto"
+        elif shutil.which("pactl"):
+            self.kind, self.desc = "pactl", "PulseAudio · salida por defecto"
+        else:
+            self.kind, self.desc = None, "instala wireplumber (wpctl)"
+        self.pct, self.muted = None, False
+
+    def read(self):
+        self.pct = None
+        if self.kind == "wpctl":
+            p = run("wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@")
+            m = re.search(r"Volume:\s*([\d.]+)", p.stdout) if ok(p) else None
+            if m:
+                self.pct = round(float(m.group(1)) * 100)
+                self.muted = "MUTED" in p.stdout
+        elif self.kind == "pactl":
+            p = run("pactl", "get-sink-volume", "@DEFAULT_SINK@")
+            m = re.search(r"(\d+)%", p.stdout) if ok(p) else None
+            if m:
+                self.pct = int(m.group(1))
+                q = run("pactl", "get-sink-mute", "@DEFAULT_SINK@")
+                self.muted = ok(q) and "yes" in q.stdout
+
+    def set(self, pct):
+        pct = clamp(pct, 0, 100)
+        if self.kind == "wpctl":
+            p = run("wpctl", "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", f"{pct}%")
+        elif self.kind == "pactl":
+            p = run("pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{pct}%")
+        else:
+            return "sin control de volumen: sudo pacman -S wireplumber"
+        self.read()
+        return None if ok(p) else first_err(p)
+
+    def toggle_mute(self):
+        if self.kind == "wpctl":
+            p = run("wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle")
+        elif self.kind == "pactl":
+            p = run("pactl", "set-sink-mute", "@DEFAULT_SINK@", "toggle")
+        else:
+            return "sin control de volumen"
+        self.read()
+        return None if ok(p) else first_err(p)
+
+
+# ---------------------------------------------------------------- batería
+
+def read_battery():
+    base = "/sys/class/power_supply"
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        return None
+    bats, ac = [], None
+    for n in names:
+        p = os.path.join(base, n)
+        typ = read_str(p + "/type")
+        if typ == "Battery" and read_str(p + "/scope") != "Device":   # fuera ratones, etc.
+            bats.append(p)
+        elif typ == "Mains":
+            ac = ac or read_str(p + "/online") == "1"
+    if not bats:
+        return None
+
+    e_now = e_full = e_design = power = 0
+    caps, states = [], []
+    for p in bats:
+        caps.append(read_int(p + "/capacity"))
+        states.append(read_str(p + "/status") or "Unknown")
+        en, ef, ed = (read_int(p + f) for f in ("/energy_now", "/energy_full", "/energy_full_design"))
+        pw = read_int(p + "/power_now")
+        if en is None:                       # baterías que informan en µAh
+            v = read_int(p + "/voltage_min_design") or read_int(p + "/voltage_now") or 0
+            cn, cf, cd = (read_int(p + f) for f in ("/charge_now", "/charge_full", "/charge_full_design"))
+            en, ef, ed = ((c or 0) * v // 1_000_000 for c in (cn, cf, cd))
+            pw = (read_int(p + "/current_now") or 0) * (read_int(p + "/voltage_now") or 0) // 1_000_000
+        e_now += en or 0
+        e_full += ef or 0
+        e_design += ed or 0
+        power += abs(pw or 0)
+
+    if len(bats) == 1 and caps[0] is not None:
+        pct = caps[0]
+    elif e_full:
+        pct = round(100 * e_now / e_full)
+    else:
+        pct = round(sum(c or 0 for c in caps) / len(caps))
+
+    if "Charging" in states:
+        status = "Charging"
+    elif "Discharging" in states:
+        status = "Discharging"
+    elif all(s == "Full" for s in states):
+        status = "Full"
+    else:
+        status = states[0]
+
+    hours = None
+    if power > 0:
+        if status == "Discharging":
+            hours = e_now / power
+        elif status == "Charging":
+            hours = max(0, e_full - e_now) / power
+
+    return dict(pct=clamp(pct, 0, 100), status=status, ac=bool(ac),
+                watts=power / 1e6 if power else None, hours=hours,
+                health=round(100 * e_full / e_design) if e_design else None)
+
+
+# ---------------------------------------------------------------- procesador
+
+class CpuInfo:
+    CPU = "/sys/devices/system/cpu"
+
+    def __init__(self):
+        self.model, self.cores = self._model()
+        self.threads = os.cpu_count() or 1
+        self.freq_files = sorted(
+            glob.glob(self.CPU + "/cpu[0-9]*/cpufreq/scaling_cur_freq"),
+            key=lambda p: int(re.search(r"cpu(\d+)/", p).group(1)))
+        self.fmax = read_int(self.CPU + "/cpu0/cpufreq/cpuinfo_max_freq")
+        self.temp_path, self.fan_path = self._sensors()
+        self._prev = None
+        self.usage = self.temp = self.fan = None
+        self.freqs = []
+
+    @staticmethod
+    def _model():
+        txt = read_str("/proc/cpuinfo") or ""
+        m = re.search(r"^model name\s*:\s*(.+)$", txt, re.M)
+        c = re.search(r"^cpu cores\s*:\s*(\d+)$", txt, re.M)
+        name = "procesador"
+        if m:
+            name = re.sub(r"\((?:R|TM)\)", "", m.group(1), flags=re.I)
+            name = re.sub(r"\s*@.*$|\s+with\s.*$|\bCPU\b|\bProcessor\b", "", name)
+            name = " ".join(name.split())
+        return name, int(c.group(1)) if c else None
+
+    @staticmethod
+    def _sensors():
+        temp = fallback = fan = None
+        for d in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+            name = read_str(d + "/name")
+            if name in ("coretemp", "k10temp", "zenpower") and not temp:
+                temp = d + "/temp1_input"
+                for lab in glob.glob(d + "/temp*_label"):
+                    if read_str(lab) in ("Package id 0", "Tctl", "Tdie"):
+                        temp = lab[:-len("label")] + "input"
+                        break
+            elif name == "thinkpad":
+                if os.path.exists(d + "/fan1_input"):
+                    fan = d + "/fan1_input"
+                if os.path.exists(d + "/temp1_input"):
+                    fallback = d + "/temp1_input"
+        if not temp:
+            for z in sorted(glob.glob("/sys/class/thermal/thermal_zone*")):
+                if read_str(z + "/type") == "x86_pkg_temp":
+                    temp = z + "/temp"
+                    break
+        return temp or fallback, fan
+
+    def read(self):
+        try:
+            with open("/proc/stat") as f:
+                vals = [int(x) for x in f.readline().split()[1:9]]
+        except (OSError, ValueError):
+            vals = None
+        if vals and len(vals) >= 4:
+            idle, total = vals[3] + (vals[4] if len(vals) > 4 else 0), sum(vals)
+            if self._prev and total > self._prev[1]:
+                di, dt = idle - self._prev[0], total - self._prev[1]
+                self.usage = clamp(100 * (dt - di) / dt, 0, 100)
+            self._prev = (idle, total)
+
+        self.freqs = [f for f in (read_int(p) for p in self.freq_files) if f]
+        if not self.freqs:
+            mhz = re.findall(r"^cpu MHz\s*:\s*([\d.]+)", read_str("/proc/cpuinfo") or "", re.M)
+            self.freqs = [int(float(x) * 1000) for x in mhz]
+        if not self.fmax and self.freqs:
+            self.fmax = max(self.freqs)
+
+        t = read_int(self.temp_path) if self.temp_path else None
+        self.temp = t / 1000 if t is not None else None
+        self.fan = read_int(self.fan_path) if self.fan_path else None
+
+
+# ---------------------------------------------------------------- escritura root
+
+def write_sysfs(files, value, suspend):
+    """Escribe en sysfs/proc; sin permiso usa sudo tee.
+    suspend=None → sudo -n (sin preguntar, para acciones automáticas)."""
+    try:
+        for f in files:
+            with open(f, "w") as fh:
+                fh.write(value)
+        return None
+    except PermissionError:
+        pass
+    except OSError as e:
+        return f"no se pudo escribir: {e.strerror}"
+    if not shutil.which("sudo"):
+        return "sin permisos: ejecuta como root"
+    if suspend is None:
+        p = run("sudo", "-n", "tee", *files, input=value)
+        return None if ok(p) else "sin permisos (sudo pide contraseña)"
+    try:
+        with suspend():
+            p = subprocess.run(["sudo", "tee", *files], input=value, text=True,
+                               stdout=subprocess.DEVNULL)
+    except KeyboardInterrupt:
+        return "cancelado"
+    except OSError as e:
+        return str(e)
+    return None if p.returncode == 0 else "sudo falló o se canceló"
+
+
+# ---------------------------------------------------------------- ventilador
+
+FAN_HINT = "control del ventilador desactivado: activa fan_control=1 (mira la cabecera del script)"
+
+
+class Fan:
+    PATH = "/proc/acpi/ibm/fan"
+    OPTIONS = ["auto", "1", "2", "3", "4", "5", "6", "7", "full-speed"]
+    LABELS = {"auto": "auto", "full-speed": "máx"}
+
+    def __init__(self):
+        self.present = os.path.exists(self.PATH)
+        self.level = self.speed = None
+        self.controllable = False
+
+    def read(self):
+        txt = read_str(self.PATH) if self.present else None
+        if not txt:
+            return
+        sp = re.search(r"^speed:\s*(\d+)", txt, re.M)
+        lv = re.search(r"^level:\s*(\S+)", txt, re.M)
+        self.speed = int(sp.group(1)) if sp else None
+        lvl = lv.group(1) if lv else None
+        self.level = "full-speed" if lvl == "disengaged" else lvl
+        self.controllable = "commands:" in txt      # solo aparece con fan_control=1
+
+    def set(self, level, suspend):
+        if not self.controllable:
+            return FAN_HINT
+        err = write_sysfs([self.PATH], f"level {level}", suspend)
+        self.read()
+        return err
+
+
+# ---------------------------------------------------------------- perfil CPU
+
+ORDER = ["power-saver", "low-power", "power", "quiet", "cool", "powersave",
+         "balance_power", "balanced", "balance_performance",
+         "balanced-performance", "schedutil", "ondemand", "conservative",
+         "userspace", "performance"]
+
+LABELS = {
+    "power-saver": "ahorro", "low-power": "ahorro", "quiet": "silencio",
+    "cool": "frío", "balanced": "equilibrado", "balanced-performance": "eq+",
+    "performance": "rendimiento",
+    "power": "ahorro máx", "balance_power": "ahorro",
+    "balance_performance": "equilibrado",
+}
+
+
+def order_key(o):
+    return ORDER.index(o) if o in ORDER else len(ORDER) // 2
+
+
+class PPD:
+    desc = "vía power-profiles-daemon"
+
+    def __init__(self):
+        p = run("powerprofilesctl", "list")
+        found = re.findall(r"^\s*\*?\s*([A-Za-z][\w-]*):\s*$",
+                           p.stdout if ok(p) else "", re.M)
+        self.options = sorted(set(found), key=order_key)
+        self.cur = None
+
+    @staticmethod
+    def available():
+        return bool(shutil.which("powerprofilesctl")) and ok(run("powerprofilesctl", "get"))
+
+    def read(self):
+        p = run("powerprofilesctl", "get")
+        self.cur = p.stdout.strip() if ok(p) else None
+
+    def set(self, opt, suspend):
+        p = run("powerprofilesctl", "set", opt)
+        self.read()
+        return None if ok(p) else first_err(p)
+
+
+class Sysfs:
+    def __init__(self, desc, files, options, pre=None):
+        self.desc, self.files, self.options, self.pre = desc, files, options, pre
+        self.cur = None
+
+    def read(self):
+        self.cur = read_str(self.files[0])
+
+    def set(self, opt, suspend):
+        err = self.pre(opt, suspend) if self.pre else None
+        if not err:
+            err = write_sysfs(self.files, opt, suspend)
+        self.read()
+        return err
+
+
+def detect_profile():
+    if PPD.available():
+        return PPD()
+
+    pp = "/sys/firmware/acpi/platform_profile"
+    choices = read_str(pp + "_choices")
+    if read_str(pp) and choices:
+        return Sysfs("vía platform_profile (ACPI) · pide sudo", [pp],
+                     sorted(choices.split(), key=order_key))
+
+    cpu = "/sys/devices/system/cpu"
+    drv = read_str(cpu + "/cpu0/cpufreq/scaling_driver") or "cpufreq"
+    epp = sorted(glob.glob(cpu + "/cpu[0-9]*/cpufreq/energy_performance_preference"))
+    gov = sorted(glob.glob(cpu + "/cpu[0-9]*/cpufreq/scaling_governor"))
+
+    if epp:
+        av = (read_str(os.path.dirname(epp[0]) + "/energy_performance_available_preferences") or "").split()
+        av = sorted((a for a in av if a != "default"), key=order_key)
+        if av:
+            def pre(opt, suspend):
+                if gov and opt != "performance" and read_str(gov[0]) == "performance":
+                    return write_sysfs(gov, "powersave", suspend)
+                return None
+            return Sysfs(f"vía {drv} EPP · pide sudo", epp, av, pre)
+
+    if gov:
+        av = (read_str(cpu + "/cpu0/cpufreq/scaling_available_governors") or "").split()
+        if av:
+            return Sysfs(f"vía {drv} governor · pide sudo", gov, sorted(av, key=order_key))
+    return None
+
+
+# ---------------------------------------------------------------- Bluetooth
+
+BT_DEV = re.compile(r"^Device\s+([0-9A-Fa-f:]{17})[ \t]*(.*)$", re.M)
+BT_KINDS = {
+    "audio-headset": "auriculares", "audio-headphones": "auriculares",
+    "audio-card": "altavoz", "input-mouse": "ratón", "input-keyboard": "teclado",
+    "input-gaming": "mando", "input-tablet": "tableta", "phone": "móvil",
+    "computer": "ordenador", "video-display": "pantalla",
+    "multimedia-player": "reproductor",
+}
+BT_ERRORS = (
+    ("page-timeout", "no responde: ¿está encendido y cerca?"),
+    ("not available", "no está disponible: ¿encendido y cerca?"),
+    ("authenticationfailed", "no se pudo emparejar (¿pide un PIN?)"),
+    ("authenticationcanceled", "emparejamiento cancelado"),
+    ("authenticationrejected", "el dispositivo rechazó el emparejamiento"),
+    ("blocked", "bloqueado por rfkill"),
+    ("not ready", "el Bluetooth está apagado"),
+    ("profile-unavailable", "sin perfil compatible (¿falta wireplumber?)"),
+)
+
+
+def bt_error(out):
+    low = out.lower()
+    for k, v in BT_ERRORS:
+        if k in low:
+            return v
+    lines = [l.strip() for l in out.splitlines()
+             if l.strip() and not l.startswith(("Attempting", "Agent", "[CHG]", "[NEW]", "[DEL]"))]
+    return (lines[-1] if lines else "error")[:80]
+
+
+class Bluetooth:
+    def __init__(self):
+        self.available = bool(shutil.which("bluetoothctl"))
+        self.error = None if self.available else "instala bluez-utils:  sudo pacman -S bluez bluez-utils"
+        self.powered = None
+        self.paired, self.found, self.hidden = [], [], 0
+        self.refreshing = False
+        self._info = {}
+        self._scan = None
+
+    def _ctl(self, *args, timeout=5):
+        p = run("bluetoothctl", *args, timeout=timeout)
+        return None if p is None else ANSI.sub("", (p.stdout or "") + (p.stderr or ""))
+
+    def _devices(self, *filt):
+        out = self._ctl("devices", *filt) or ""
+        return [(m.upper(), clean(n.strip())) for m, n in BT_DEV.findall(out)]
+
+    @property
+    def scanning(self):
+        return self._scan is not None and self._scan.poll() is None
+
+    def refresh(self):
+        if not self.available:
+            return
+        show = self._ctl("show", timeout=4)
+        if show is None:
+            self.error, self.powered = "bluetooth no responde:  sudo systemctl enable --now bluetooth", None
+            return
+        if "Controller" not in show:
+            self.error, self.powered = "no se encuentra el adaptador Bluetooth", None
+            return
+        self.error = None
+        self.powered = bool(re.search(r"Powered:\s*yes", show))
+
+        paired = self._devices("Paired")
+        connected = {m for m, _ in self._devices("Connected")}
+        items = []
+        for mac, name in paired:
+            info = self._info.get(mac)
+            if info is None or mac in connected:
+                txt = self._ctl("info", mac) or ""
+                icon = re.search(r"Icon:\s*(\S+)", txt)
+                bat = re.search(r"Battery Percentage:.*\((\d+)\)", txt)
+                info = dict(kind=BT_KINDS.get(icon.group(1), "") if icon else "",
+                            battery=int(bat.group(1)) if bat else None)
+                self._info[mac] = info
+            items.append(dict(mac=mac, name=name or mac, connected=mac in connected,
+                              kind=info["kind"],
+                              battery=info["battery"] if mac in connected else None))
+        items.sort(key=lambda d: (not d["connected"], d["name"].lower()))
+
+        known = {d["mac"] for d in items}
+        found, hidden = [], 0
+        for mac, name in self._devices():
+            if mac in known:
+                continue
+            if not name or name.replace("-", ":").upper() == mac:
+                hidden += 1             # sin nombre: casi siempre balizas BLE
+                continue
+            found.append(dict(mac=mac, name=name))
+        found.sort(key=lambda d: d["name"].lower())
+        self.paired, self.found, self.hidden = items, found, hidden
+
+    def start_scan(self, secs=20):
+        if self.scanning or not self.powered:
+            return
+        try:
+            self._scan = subprocess.Popen(
+                ["bluetoothctl", "--timeout", str(secs), "scan", "on"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            self._scan = None
+
+    def stop_scan(self):
+        if self.scanning:
+            self._scan.terminate()
+            try:
+                self._scan.wait(2)
+            except subprocess.TimeoutExpired:
+                self._scan.kill()
+
+    @staticmethod
+    def _result(out, ok_words):
+        if out is None:
+            return "bluetoothctl no respondió (tiempo agotado)"
+        return None if any(w in out for w in ok_words) else bt_error(out)
+
+    def connect(self, mac):
+        return self._result(self._ctl("connect", mac, timeout=30), ("Connection successful",))
+
+    def disconnect(self, mac):
+        return self._result(self._ctl("disconnect", mac, timeout=15), ("Successful",))
+
+    def pair(self, mac):
+        self.stop_scan()
+        out = self._ctl("--agent", "NoInputNoOutput", "pair", mac, timeout=45)
+        err = self._result(out, ("Pairing successful", "AlreadyExists"))
+        if err:
+            return err
+        self._ctl("trust", mac)
+        self._info.pop(mac, None)
+        return self.connect(mac)
+
+    def set_power(self, on):
+        if on and shutil.which("rfkill"):
+            run("rfkill", "unblock", "bluetooth")
+        return self._result(self._ctl("power", "on" if on else "off", timeout=8), ("succeeded",))
+
+
+# ---------------------------------------------------------------- Wi-Fi
+
+WIFI_ERRORS = (
+    ("secrets were required", "contraseña incorrecta"),
+    ("property is invalid", "contraseña no válida (mínimo 8 caracteres)"),
+    ("no network with ssid", "la red ya no está a la vista"),
+    ("not authorized", "sin permisos (polkit)"),
+    ("insufficient privileges", "sin permisos (polkit)"),
+    ("timeout", "tiempo agotado"),
+)
+
+
+def nm_fields(line):
+    """Separa una línea de `nmcli -t` respetando los ':' escapados."""
+    return [clean(p.replace("\\:", ":").replace("\\\\", "\\"))
+            for p in re.split(r"(?<!\\):", line)]
+
+
+class Wifi:
+    def __init__(self):
+        self.available = bool(shutil.which("nmcli"))
+        self.error = None if self.available else "instala NetworkManager:  sudo pacman -S networkmanager"
+        self.enabled = self.iface = self.active = self.ip = None
+        self.saved, self.found = [], []
+        self.refreshing = self.scanning = False
+
+    def _nm(self, *args, timeout=8):
+        return run("nmcli", *args, timeout=timeout)
+
+    def refresh(self):
+        if not self.available:
+            return
+        p = self._nm("radio", "wifi")
+        if not ok(p):
+            self.error = "NetworkManager no responde:  sudo systemctl enable --now NetworkManager"
+            return
+        self.error = None
+        self.enabled = p.stdout.strip() == "enabled"
+
+        iface = active = ip = None
+        p = self._nm("-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device")
+        for line in p.stdout.splitlines() if ok(p) else []:
+            f = nm_fields(line)
+            if len(f) >= 4 and f[1] == "wifi":
+                iface, active = f[0], (f[3] if f[3] and f[3] != "--" else None)
+                break
+        if iface and active:
+            p = self._nm("-g", "IP4.ADDRESS", "device", "show", iface)
+            if ok(p) and p.stdout.strip():
+                ip = p.stdout.strip().split("|")[0].strip().split("/")[0]
+
+        nets = {}
+        p = self._nm("-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "device", "wifi", "list", "--rescan", "no")
+        for line in p.stdout.splitlines() if ok(p) else []:
+            f = nm_fields(line)
+            if len(f) < 4 or not f[1]:
+                continue
+            sig = int(f[2]) if f[2].isdigit() else 0
+            if f[1] not in nets or sig > nets[f[1]]["signal"]:
+                nets[f[1]] = dict(ssid=f[1], signal=sig,
+                                  security="" if f[3] in ("", "--") else f[3])
+
+        saved = []
+        p = self._nm("-t", "-f", "NAME,UUID,TYPE,ACTIVE", "connection", "show")
+        for line in p.stdout.splitlines() if ok(p) else []:
+            f = nm_fields(line)
+            if len(f) >= 4 and f[2] in ("802-11-wireless", "wifi"):
+                net = nets.get(f[0])
+                saved.append(dict(name=f[0], uuid=f[1], active=f[3] == "yes",
+                                  signal=net["signal"] if net else None,
+                                  security=net["security"] if net else ""))
+        saved.sort(key=lambda d: (not d["active"], d["signal"] is None,
+                                  -(d["signal"] or 0), d["name"].lower()))
+        names = {d["name"] for d in saved}
+        self.iface, self.active, self.ip = iface, active, ip
+        self.saved = saved
+        self.found = sorted((n for n in nets.values() if n["ssid"] not in names),
+                            key=lambda n: -n["signal"])
+
+    def rescan(self):
+        self.scanning = True
+        try:
+            self._nm("device", "wifi", "rescan", timeout=15)
+            self.refresh()
+        finally:
+            self.scanning = False
+
+    @staticmethod
+    def _result(p):
+        if p is None:
+            return "nmcli no respondió (tiempo agotado)"
+        if p.returncode == 0:
+            return None
+        low = ((p.stderr or "") + (p.stdout or "")).lower()
+        for k, v in WIFI_ERRORS:
+            if k in low:
+                return v
+        return first_err(p)
+
+    def connect_saved(self, uuid):
+        return self._result(self._nm("--wait", "30", "connection", "up", "uuid", uuid, timeout=40))
+
+    def disconnect(self, uuid):
+        return self._result(self._nm("connection", "down", "uuid", uuid, timeout=15))
+
+    def connect_new(self, ssid, password=None):
+        args = ["--wait", "30", "device", "wifi", "connect", ssid]
+        if password:
+            args += ["password", password]
+        if self.iface:
+            args += ["ifname", self.iface]
+        return self._result(self._nm(*args, timeout=40))
+
+    def set_radio(self, on):
+        if on and shutil.which("rfkill"):
+            run("rfkill", "unblock", "wifi")
+        return self._result(self._nm("radio", "wifi", "on" if on else "off"))
+
+
+# ---------------------------------------------------------------- colores
+
+HAS_COLOR = False
+HAS256 = False
+DEFAULT_BG = -1
+_pairs = {}
+
+THEME = {            # (256 colores, 8 colores)
+    "accent": (213, curses.COLOR_MAGENTA),
+    "text":   (252, curses.COLOR_WHITE),
+    "dim":    (244, curses.COLOR_WHITE),
+    "empty":  (237, curses.COLOR_WHITE),
+    "green":  (114, curses.COLOR_GREEN),
+    "yellow": (221, curses.COLOR_YELLOW),
+    "red":    (203, curses.COLOR_RED),
+    "cyan":   (117, curses.COLOR_CYAN),
+}
+
+PALETTES = {
+    "bright": ([130, 136, 172, 178, 214, 220, 221, 227, 228, 229], [curses.COLOR_YELLOW]),
+    "vol":    ([25, 26, 32, 33, 39, 45, 51, 87, 123, 159], [curses.COLOR_CYAN]),
+    "prof":   ([114, 150, 186, 222, 216, 210, 203],
+               [curses.COLOR_GREEN, curses.COLOR_YELLOW, curses.COLOR_RED]),
+    "freq":   ([61, 62, 63, 99, 105, 141, 147, 177, 183, 219], [curses.COLOR_MAGENTA]),
+}
+
+
+def init_colors():
+    global HAS_COLOR, HAS256, DEFAULT_BG
+    if not curses.has_colors():
+        return
+    curses.start_color()
+    try:
+        curses.use_default_colors()
+        DEFAULT_BG = -1
+    except curses.error:
+        DEFAULT_BG = curses.COLOR_BLACK
+    HAS_COLOR = True
+    HAS256 = curses.COLORS >= 256
+
+
+def color(fg, bg=None):
+    if not HAS_COLOR:
+        return 0
+    key = (fg, DEFAULT_BG if bg is None else bg)
+    if key not in _pairs:
+        n = len(_pairs) + 1
+        if n >= curses.COLOR_PAIRS:
+            return 0
+        try:
+            curses.init_pair(n, *key)
+        except curses.error:
+            return 0
+        _pairs[key] = n
+    return curses.color_pair(_pairs[key])
+
+
+def C(name):
+    c256, c8 = THEME[name]
+    if HAS256:
+        return color(c256)
+    attr = color(c8)
+    return attr | curses.A_DIM if name in ("dim", "empty") else attr
+
+
+def palette(name):
+    p256, p8 = PALETTES[name]
+    return p256 if HAS256 else p8
+
+
+def title_attr(active=False):
+    if HAS256:
+        c = color(62, 231) if active else color(231, 62)
+    elif active:
+        c = color(curses.COLOR_MAGENTA, curses.COLOR_WHITE)
+    else:
+        c = color(curses.COLOR_WHITE, curses.COLOR_MAGENTA)
+    return c | curses.A_BOLD
+
+
+def spinner():
+    sp = G["spin"]
+    return sp[int(time.time() * 10) % len(sp)]
+
+
+# ---------------------------------------------------------------- dibujo: piezas
+
+def put(scr, y, x, text, attr=0):
+    h, w = scr.getmaxyx()
+    if not (0 <= y < h and 0 <= x < w):
+        return 0
+    text = text[:max(0, w - x - 1)]
+    try:
+        scr.addstr(y, x, text, attr)
+    except curses.error:
+        pass
+    return len(text)
+
+
+def bar(scr, y, x, width, pct, pal, solid=None):
+    filled = clamp(width * pct / 100, 0, width)
+    empty = G["empty"] if HAS_COLOR else G["empty_nc"]
+    for i in range(width):
+        if i < filled:
+            attr = solid if solid is not None else color(pal[min(len(pal) - 1, i * len(pal) // width)])
+            put(scr, y, x + i, G["full"], attr)
+        else:
+            put(scr, y, x + i, empty, C("empty"))
+
+
+def signal_bars(scr, y, x, signal):
+    chars = G["sig"]
+    if signal is None:
+        n, col = 0, "empty"
+    else:
+        n = 4 if signal >= 75 else 3 if signal >= 50 else 2 if signal >= 25 else 1
+        col = "green" if n >= 3 else "yellow" if n == 2 else "red"
+    for i, ch in enumerate(chars):
+        put(scr, y, x + i, ch, C(col) if i < n else C("empty"))
+
+
+def fmt_hours(h):
+    m = int(round(h * 60))
+    return f"{m // 60} h {m % 60:02d} min"
+
+
+def help_bar(scr, h, items):
+    x = 1
+    for k, d in items:
+        x += put(scr, h - 1, x, f" {k} ", C("accent") | curses.A_REVERSE | curses.A_BOLD)
+        x += put(scr, h - 1, x, f" {d}  ", C("dim"))
+
+
+def geometry(w):
+    xl = 4
+    xb = xl + 11
+    barw = max(10, min(50, w - xb - 16))
+    return xl, xb, barw, xb + barw + 2
+
+
+# ---------------------------------------------------------------- pestaña Sistema
+
+def system_rows(h):
+    return 4 if h >= 23 else 3          # la fila del ventilador solo si cabe
+
+
+def draw_system(scr, s, h, w):
+    xl, xb, barw, xp = geometry(w)
+    hint = C("dim")
+
+    def label(y, i, text):
+        sel = i == s.sel
+        put(scr, y, 2, G["sel"] if sel else " ", C("accent") | curses.A_BOLD)
+        put(scr, y, xl, text, (C("accent") | curses.A_BOLD) if sel else C("text"))
+
+    # brillo
+    y = 2
+    label(y, 0, "Brillo")
+    if s.bl.pct is None:
+        put(scr, y, xb, "no disponible", hint)
+        put(scr, y + 1, xb, "no hay nada en /sys/class/backlight", hint)
+    else:
+        pal = palette("bright")
+        bar(scr, y, xb, barw, s.bl.pct, pal)
+        put(scr, y, xp, f"{s.bl.pct:3d}%", color(pal[-1]) | curses.A_BOLD)
+        put(scr, y + 1, xb, s.bl.name, hint)
+
+    # volumen
+    y = 5
+    label(y, 1, "Volumen")
+    if s.vol.pct is None:
+        put(scr, y, xb, "no disponible", hint)
+    else:
+        pal = palette("vol")
+        bar(scr, y, xb, barw, s.vol.pct, pal, solid=C("dim") if s.vol.muted else None)
+        if s.vol.muted:
+            put(scr, y, xp, "MUTE", C("red") | curses.A_BOLD)
+        else:
+            put(scr, y, xp, f"{s.vol.pct:3d}%", color(pal[-1]) | curses.A_BOLD)
+    put(scr, y + 1, xb, s.vol.desc, hint)
+
+    # perfil de CPU
+    y = 8
+    label(y, 2, "CPU")
+    pr = s.prof
+    if not pr or not pr.options:
+        put(scr, y, xb, "sin control", hint)
+        put(scr, y + 1, xb, "sudo pacman -S power-profiles-daemon", hint)
+    else:
+        pal, n, x = palette("prof"), len(pr.options), xb
+        for i, o in enumerate(pr.options):
+            c = pal[round(i * (len(pal) - 1) / (n - 1))] if n > 1 else pal[len(pal) // 2]
+            txt = f" {LABELS.get(o, o)} "
+            attr = color(c) | curses.A_REVERSE | curses.A_BOLD if o == pr.cur else hint
+            x += put(scr, y, x, txt, attr) + 1
+        if pr.cur and pr.cur not in pr.options:
+            put(scr, y, x, f"({pr.cur})", hint)
+        put(scr, y + 1, xb, pr.desc, hint)
+
+    # batería
+    put(scr, 11, 2, G["sep"] * (w - 4), C("empty"))
+    y = 12
+    put(scr, y, xl, "Batería", C("text"))
+    b = s.bat
+    if not b:
+        put(scr, y, xb, "no se detecta batería", hint)
+    else:
+        lvl = "green" if b["pct"] >= 50 or b["status"] == "Charging" else "yellow" if b["pct"] >= 20 else "red"
+        battr = C(lvl)
+        bar(scr, y, xb, barw, b["pct"], None, solid=battr)
+        put(scr, y, xp, f"{b['pct']:3d}%", battr | curses.A_BOLD)
+        st = {"Charging": (f"{G['bolt']} cargando", "green"),
+              "Discharging": ("descargando", "yellow" if b["pct"] >= 20 else "red"),
+              "Full": ("llena", "green"),
+              "Not charging": ("en pausa", "cyan")}.get(b["status"], (b["status"].lower(), "dim"))
+        put(scr, y, xp + 6, st[0], C(st[1]))
+
+        parts = []
+        if b["watts"]:
+            parts.append(f"{b['watts']:.1f} W")
+        if b["hours"] is not None and b["hours"] < 48:
+            parts.append(("quedan " if b["status"] == "Discharging" else "llena en ")
+                         + fmt_hours(b["hours"]))
+        if b["health"]:
+            parts.append(f"salud {b['health']}%")
+        parts.append("enchufado" if b["ac"] else "a batería")
+        put(scr, y + 1, xb, f" {G['dot']} ".join(parts), hint)
+
+    if h < 23:
+        return
+
+    # procesador
+    cpu = s.cpu
+    put(scr, 14, 2, G["sep"] * (w - 4), C("empty"))
+    put(scr, 15, xl, "Procesador", C("text"))
+    x = xb + put(scr, 15, xb, cpu.model, C("text") | curses.A_BOLD)
+    cores = f"{cpu.cores} núcleos / " if cpu.cores else ""
+    put(scr, 15, x, f"  {cores}{cpu.threads} hilos", hint)
+
+    put(scr, 16, xl, "Uso", hint)
+    if cpu.usage is None:
+        put(scr, 16, xb, "midiendo…", hint)
+    else:
+        pal = palette("prof")
+        bar(scr, 16, xb, barw, cpu.usage, pal)
+        lvl = pal[min(len(pal) - 1, cpu.usage * len(pal) // 101)]
+        put(scr, 16, xp, f"{cpu.usage:3d}%", color(lvl) | curses.A_BOLD)
+
+    put(scr, 17, xl, "Frecuencia", hint)
+    put(scr, 18, xl, "Por hilo", hint)
+    if not cpu.freqs or not cpu.fmax:
+        put(scr, 17, xb, "no disponible", hint)
+    else:
+        pal = palette("freq")
+        avg = sum(cpu.freqs) / len(cpu.freqs)
+        bar(scr, 17, xb, barw, 100 * avg / cpu.fmax, pal)
+        x = xp + put(scr, 17, xp, f"{avg / 1e6:.1f} GHz", color(pal[-1]) | curses.A_BOLD)
+        put(scr, 17, x + 1, f"máx {cpu.fmax / 1e6:.1f}", hint)
+        sp = G["spark"]
+        for i, f in enumerate(cpu.freqs):
+            r = min(1.0, f / cpu.fmax)
+            put(scr, 18, xb + 2 * i, sp[round(r * (len(sp) - 1))],
+                color(pal[round(r * (len(pal) - 1))]))
+
+    put(scr, 19, xl, "Temp.", hint)
+    if cpu.temp is None:
+        put(scr, 19, xb, "sin sensor", hint)
+    else:
+        t = cpu.temp
+        tattr = C("green" if t < 60 else "yellow" if t < 80 else "red")
+        bar(scr, 19, xb, barw, (t - 30) * 100 / 70, None, solid=tattr)
+        put(scr, 19, xp, f"{t:.0f} °C", tattr | curses.A_BOLD)
+
+    # ventilador (control)
+    y = 20
+    label(y, 3, "Ventilador")
+    fan = s.fan
+    rpm = fan.speed if fan.speed is not None else cpu.fan
+    x = xb
+    if fan.present and fan.level:
+        pal = palette("prof")
+        for i, o in enumerate(Fan.OPTIONS):
+            base = C("cyan") if o == "auto" else color(pal[round((i - 1) * (len(pal) - 1) / 7)])
+            if o == fan.level:
+                attr = base | curses.A_REVERSE | curses.A_BOLD
+            else:
+                attr = hint if fan.controllable else C("empty")
+            x += put(scr, y, x, f" {Fan.LABELS.get(o, o)} ", attr)
+        if fan.level not in Fan.OPTIONS:
+            x += put(scr, y, x + 1, f"(nivel {fan.level})", C("yellow")) + 1
+    elif rpm is None:
+        put(scr, y, x, "no disponible", hint)
+    if rpm is not None:
+        x += 1 + put(scr, y, x + 1, f"{rpm} rpm" if rpm else "parado", hint)
+    if fan.present and not fan.controllable:
+        put(scr, y, x + 1, "· solo lectura", hint)
+
+
+def keys_system(scr, s, ch, h):
+    rows = system_rows(h)
+    s.sel = min(s.sel, rows - 1)
+    if ch in (curses.KEY_UP, "k"):
+        s.sel = (s.sel - 1) % rows
+        return
+    if ch in (curses.KEY_DOWN, "j"):
+        s.sel = (s.sel + 1) % rows
+        return
+    if ch == "m":
+        report(s, s.vol.toggle_mute())
+        return
+    delta = -1 if ch in (curses.KEY_LEFT, "h", "-") else 1 if ch in (curses.KEY_RIGHT, "l", "+", "=") else 0
+    if not delta:
+        return
+    suspend = lambda: suspended(scr)
+    if s.sel == 0:
+        report(s, s.bl.set(s.bl.pct + delta * STEP) if s.bl.pct is not None else "brillo no disponible")
+    elif s.sel == 1:
+        report(s, s.vol.set(s.vol.pct + delta * STEP) if s.vol.pct is not None else "volumen no disponible")
+    elif s.sel == 2:
+        if not s.prof or not s.prof.options:
+            report(s, "sin control de perfil:  sudo pacman -S power-profiles-daemon")
+        else:
+            new = step_choice(s.prof.options, s.prof.cur, delta)
+            if new:
+                report(s, s.prof.set(new, suspend))
+    elif s.sel == 3:
+        if not s.fan.present:
+            report(s, "no hay /proc/acpi/ibm/fan (¿módulo thinkpad_acpi?)")
+        elif not s.fan.controllable:
+            report(s, FAN_HINT)
+        else:
+            new = step_choice(Fan.OPTIONS, s.fan.level, delta)
+            if new:
+                report(s, s.fan.set(new, suspend))
+
+
+# ---------------------------------------------------------------- pestañas de red
+
+def cur_index(v, items, keyf):
+    """Mantiene la selección por clave aunque la lista se reordene."""
+    sec = v["section"]
+    k = v["key"][sec]
+    for i, it in enumerate(items):
+        if keyf(it) == k:
+            v["idx"][sec] = i
+            return i
+    i = max(0, min(v["idx"][sec], len(items) - 1))
+    v["idx"][sec] = i
+    v["key"][sec] = keyf(items[i]) if items else None
+    return i
+
+
+def move_sel(v, items, keyf, delta):
+    if not items:
+        return
+    i = max(0, min(len(items) - 1, cur_index(v, items, keyf) + delta))
+    v["idx"][v["section"]] = i
+    v["key"][v["section"]] = keyf(items[i])
+
+
+def draw_header(scr, title, parts):
+    x = 4 + put(scr, 2, 4, title, C("accent") | curses.A_BOLD) + 2
+    for text, attr in parts:
+        x += put(scr, 2, x, text, attr)
+
+
+def draw_sections(scr, labels, active, extra=None):
+    x = 4
+    for i, lab in enumerate(labels):
+        attr = (C("accent") | curses.A_REVERSE | curses.A_BOLD) if i == active else C("dim")
+        x += put(scr, 4, x, f" {lab} ", attr) + 2
+    if extra:
+        put(scr, 4, x, *extra)
+
+
+def draw_list(scr, h, items, sel, render, empty_text):
+    y0, y1 = 6, h - 3
+    if not items:
+        put(scr, y0, 4, empty_text, C("dim"))
+        return
+    rows = y1 - y0 + 1
+    top = max(0, min(sel - rows // 2, len(items) - rows))
+    for n, it in enumerate(items[top:top + rows]):
+        i = top + n
+        y = y0 + n
+        is_sel = i == sel
+        put(scr, y, 2, G["sel"] if is_sel else " ", C("accent") | curses.A_BOLD)
+        render(y, it, is_sel)
+    if top > 0:
+        put(scr, y0, scr.getmaxyx()[1] - 3, "▲" if G["sel"] == "▶" else "^", C("dim"))
+    if top + rows < len(items):
+        put(scr, y1, scr.getmaxyx()[1] - 3, "▼" if G["sel"] == "▶" else "v", C("dim"))
+
+
+def bt_items(s):
+    v = s.view[1]
+    return s.bt.paired if v["section"] == 0 else s.bt.found
+
+
+def draw_bt(scr, s, h, w):
+    bt, v = s.bt, s.view[1]
+    if bt.error:
+        draw_header(scr, "Bluetooth", [(bt.error, C("red"))])
+    elif bt.powered is None:
+        draw_header(scr, "Bluetooth", [(f"{spinner()} leyendo…", C("dim"))])
+    else:
+        on = bt.powered
+        n_conn = sum(d["connected"] for d in bt.paired)
+        parts = [(f"{G['on']} encendido" if on else f"{G['off']} apagado", C("green") if on else C("dim"))]
+        if on and n_conn:
+            parts.append((f"  {G['dot']} {n_conn} conectado{'s' if n_conn > 1 else ''}", C("dim")))
+        draw_header(scr, "Bluetooth", parts)
+
+    extra = None
+    if v["section"] == 1:
+        if bt.scanning:
+            extra = (f"{spinner()} buscando…", C("cyan"))
+        elif bt.hidden:
+            extra = (f"+{bt.hidden} sin nombre ocultos", C("dim"))
+    draw_sections(scr, [f"Memorizados ({len(bt.paired)})", "Buscar nuevos"], v["section"], extra)
+
+    items = bt_items(s)
+    sel = cur_index(v, items, lambda d: d["mac"])
+    col_status, col_bat, col_kind = w - 14, w - 20, w - 33
+    namew = max(8, col_kind - 5)
+
+    def render(y, d, is_sel):
+        put(scr, y, 4, d["name"][:namew], (C("accent") | curses.A_BOLD) if is_sel else C("text"))
+        if d.get("kind"):
+            put(scr, y, col_kind, d["kind"][:12], C("dim"))
+        if d.get("battery") is not None:
+            b = d["battery"]
+            put(scr, y, col_bat, f"{b:3d}%", C("green" if b >= 50 else "yellow" if b >= 20 else "red"))
+        if d.get("connected"):
+            put(scr, y, col_status, f"{G['on']} conectado", C("green") | curses.A_BOLD)
+        elif is_sel:
+            put(scr, y, col_status, "Enter: conectar" if v["section"] == 0 else "Enter: emparejar", C("dim"))
+
+    if bt.powered is False:
+        empty = "Bluetooth apagado · pulsa p para encenderlo"
+    elif v["section"] == 0:
+        empty = "No hay dispositivos memorizados · usa «Buscar nuevos» (→)"
+    elif bt.scanning:
+        empty = "Buscando dispositivos… pon el tuyo en modo emparejamiento"
+    else:
+        empty = "No se ha encontrado nada · pulsa r para buscar otra vez"
+    draw_list(scr, h, items, sel, render, empty if not bt.error else "")
+
+
+def wifi_items(s):
+    return s.wifi.saved if s.view[2]["section"] == 0 else s.wifi.found
+
+
+def wifi_key(s):
+    return (lambda d: d["uuid"]) if s.view[2]["section"] == 0 else (lambda d: d["ssid"])
+
+
+def draw_wifi(scr, s, h, w):
+    wf, v = s.wifi, s.view[2]
+    if wf.error:
+        draw_header(scr, "Wi-Fi", [(wf.error, C("red"))])
+    elif wf.enabled is None:
+        draw_header(scr, "Wi-Fi", [(f"{spinner()} leyendo…", C("dim"))])
+    elif not wf.enabled:
+        draw_header(scr, "Wi-Fi", [(f"{G['off']} desactivado", C("dim"))])
+    else:
+        parts = [(f"{G['on']} activado", C("green"))]
+        if wf.active:
+            parts.append((f"  {G['dot']} ", C("dim")))
+            parts.append((wf.active, C("text") | curses.A_BOLD))
+            if wf.ip:
+                parts.append((f"  {G['dot']} {wf.ip}", C("dim")))
+        else:
+            parts.append((f"  {G['dot']} sin conexión", C("dim")))
+        draw_header(scr, "Wi-Fi", parts)
+
+    extra = (f"{spinner()} buscando…", C("cyan")) if v["section"] == 1 and wf.scanning else None
+    draw_sections(scr, [f"Guardadas ({len(wf.saved)})", "Buscar nuevas"], v["section"], extra)
+
+    items = wifi_items(s)
+    sel = cur_index(v, items, wifi_key(s))
+    col_status, col_sec = w - 14, w - 27
+    namew = max(8, col_sec - 11)
+
+    def render(y, d, is_sel):
+        signal_bars(scr, y, 4, d.get("signal"))
+        name = d.get("name") or d.get("ssid")
+        put(scr, y, 9, name[:namew], (C("accent") | curses.A_BOLD) if is_sel else C("text"))
+        sec = d.get("security")
+        if sec:
+            put(scr, y, col_sec, sec[:12], C("dim"))
+        elif v["section"] == 1:
+            put(scr, y, col_sec, "abierta", C("yellow"))
+        if d.get("active"):
+            put(scr, y, col_status, f"{G['on']} conectado", C("green") | curses.A_BOLD)
+        elif v["section"] == 0 and d.get("signal") is None:
+            put(scr, y, col_status, "no visible", C("dim"))
+        elif is_sel:
+            put(scr, y, col_status, "Enter: conectar", C("dim"))
+
+    if wf.enabled is False:
+        empty = "Wi-Fi desactivado · pulsa p para activarlo"
+    elif v["section"] == 0:
+        empty = "No hay redes guardadas · usa «Buscar nuevas» (→)"
+    elif wf.scanning:
+        empty = "Buscando redes…"
+    else:
+        empty = "No se ve ninguna red nueva · pulsa r para buscar otra vez"
+    draw_list(scr, h, items, sel, render, empty if not wf.error else "")
+
+
+def enter_section(s, tab):
+    """Al entrar en «Buscar nuevos» empieza a buscar solo."""
+    if s.view[tab]["section"] != 1:
+        return
+    if tab == 1:
+        s.bt.start_scan()
+    elif not s.wifi.scanning and s.wifi.enabled:
+        threading.Thread(target=safe(s.wifi.rescan), daemon=True).start()
+
+
+def keys_net(scr, s, ch, h):
+    tab = s.tab
+    v = s.view[tab]
+    if tab == 1:
+        obj, items, keyf = s.bt, bt_items(s), (lambda d: d["mac"])
+    else:
+        obj, items, keyf = s.wifi, wifi_items(s), wifi_key(s)
+
+    if ch in (curses.KEY_LEFT, "h") and v["section"] != 0:
+        v["section"] = 0
+    elif ch in (curses.KEY_RIGHT, "l") and v["section"] != 1:
+        v["section"] = 1
+        enter_section(s, tab)
+    elif ch in (curses.KEY_UP, "k"):
+        move_sel(v, items, keyf, -1)
+    elif ch in (curses.KEY_DOWN, "j"):
+        move_sel(v, items, keyf, 1)
+    elif ch in (curses.KEY_PPAGE, curses.KEY_NPAGE):
+        move_sel(v, items, keyf, -(h - 8) if ch == curses.KEY_PPAGE else h - 8)
+    elif ch == "r":
+        if v["section"] == 1:
+            if tab == 1:
+                if not s.bt.powered:
+                    report(s, "enciende el Bluetooth con p")
+                else:
+                    s.bt.start_scan()
+            elif not s.wifi.scanning:
+                threading.Thread(target=safe(s.wifi.rescan), daemon=True).start()
+        s.t_net = 0
+    elif ch == "p":
+        if obj.error:
+            report(s, obj.error)
+        elif tab == 1:
+            on = not s.bt.powered
+            start_task(s, "Encendiendo Bluetooth…" if on else "Apagando Bluetooth…",
+                       lambda: s.bt.set_power(on), s.bt.refresh,
+                       "Bluetooth encendido" if on else "Bluetooth apagado")
+        else:
+            on = not s.wifi.enabled
+            start_task(s, "Activando Wi-Fi…" if on else "Desactivando Wi-Fi…",
+                       lambda: s.wifi.set_radio(on), s.wifi.refresh,
+                       "Wi-Fi activado" if on else "Wi-Fi desactivado")
+    elif ch in ("\n", "\r", curses.KEY_ENTER) and items:
+        d = items[cur_index(v, items, keyf)]
+        if tab == 1:
+            enter_bt(s, d)
+        else:
+            enter_wifi(s, d)
+
+
+def enter_bt(s, d):
+    bt = s.bt
+    if not bt.powered:
+        report(s, "enciende el Bluetooth con p")
+    elif s.view[1]["section"] == 0:
+        if d["connected"]:
+            start_task(s, f"Desconectando {d['name']}…", lambda: bt.disconnect(d["mac"]),
+                       bt.refresh, f"{d['name']} desconectado")
+        else:
+            start_task(s, f"Conectando a {d['name']}…", lambda: bt.connect(d["mac"]),
+                       bt.refresh, f"conectado a {d['name']}")
+    else:
+        def done():
+            bt.refresh()
+            if any(p["mac"] == d["mac"] for p in bt.paired):
+                v = s.view[1]
+                v["section"], v["key"][0] = 0, d["mac"]
+        start_task(s, f"Emparejando con {d['name']}…", lambda: bt.pair(d["mac"]),
+                   done, f"{d['name']} emparejado y conectado")
+
+
+def enter_wifi(s, d):
+    wf = s.wifi
+    if not wf.enabled:
+        report(s, "activa el Wi-Fi con p")
+    elif s.view[2]["section"] == 0:
+        if d["active"]:
+            start_task(s, f"Desconectando de {d['name']}…", lambda: wf.disconnect(d["uuid"]),
+                       wf.refresh, f"desconectado de {d['name']}")
+        else:
+            start_task(s, f"Conectando a {d['name']}…", lambda: wf.connect_saved(d["uuid"]),
+                       wf.refresh, f"conectado a {d['name']}")
+    elif "802.1X" in d["security"]:
+        report(s, "las redes empresariales (802.1X) no están soportadas aquí")
+    elif d["security"]:
+        s.modal = dict(ssid=d["ssid"], buf="", show=False)
+    else:
+        connect_new_wifi(s, d["ssid"], None)
+
+
+def connect_new_wifi(s, ssid, password):
+    wf = s.wifi
+
+    def done():
+        wf.refresh()
+        if any(x["name"] == ssid for x in wf.saved):
+            s.view[2]["section"] = 0
+    start_task(s, f"Conectando a {ssid}…", lambda: wf.connect_new(ssid, password),
+               done, f"conectado a {ssid}")
+
+
+# ---------------------------------------------------------------- contraseña
+
+def draw_modal(scr, s, h, w):
+    m = s.modal
+    bw = min(56, w - 4)
+    bx, by = (w - bw) // 2, max(3, h // 2 - 4)
+    tl, tr, bl, br, hz, vt = G["box"]
+    border = C("accent") | curses.A_BOLD
+    body = C("text")
+    put(scr, by, bx, tl + hz * (bw - 2) + tr, border)
+    for i in range(1, 6):
+        put(scr, by + i, bx, vt, border)
+        put(scr, by + i, bx + 1, " " * (bw - 2), body)
+        put(scr, by + i, bx + bw - 1, vt, border)
+    put(scr, by + 6, bx, bl + hz * (bw - 2) + br, border)
+    put(scr, by + 1, bx + 2, f"Contraseña de «{m['ssid']}»"[:bw - 4], C("accent") | curses.A_BOLD)
+    shown = m["buf"] if m["show"] else G["bullet"] * len(m["buf"])
+    room = bw - 6
+    field = (shown + "_")[-room:]
+    put(scr, by + 3, bx + 2, "> ", C("dim"))
+    put(scr, by + 3, bx + 4, field.ljust(room), C("text") | curses.A_BOLD)
+    put(scr, by + 5, bx + 2, "Enter conectar · Tab mostrar · Esc cancelar"[:bw - 4], C("dim"))
+
+
+def keys_modal(s, ch):
+    m = s.modal
+    if ch == "\x1b":
+        s.modal = None
+    elif ch in ("\n", "\r", curses.KEY_ENTER):
+        ssid, pw = m["ssid"], m["buf"]
+        s.modal = None
+        connect_new_wifi(s, ssid, pw)
+    elif ch == "\t":
+        m["show"] = not m["show"]
+    elif ch in (curses.KEY_BACKSPACE, "\x7f", "\b"):
+        m["buf"] = m["buf"][:-1]
+    elif isinstance(ch, str) and ch.isprintable() and len(m["buf"]) < 63:
+        m["buf"] += ch
+
+
+# ---------------------------------------------------------------- tareas y mensajes
+
+class State:
+    pass
+
+
+def report(s, err, ok_text=None, secs=4):
+    if err:
+        s.msg, s.msg_ok = err, False
+    elif ok_text:
+        s.msg, s.msg_ok = ok_text, True
+    else:
+        return
+    s.msg_until = time.time() + secs
+
+
+def safe(fn):
+    def wrapper():
+        try:
+            fn()
+        except Exception:
+            pass
+    return wrapper
+
+
+def start_task(s, text, fn, then=None, ok_text=None):
+    """Lanza una operación lenta (conectar, emparejar…) sin congelar la interfaz."""
+    if s.busy:
+        report(s, "espera, hay una operación en curso")
+        return
+    s.busy = text
+
+    def work():
+        try:
+            err = fn()
+        except Exception as e:          # que un fallo raro no tire el hilo
+            err = f"error: {e}"
+        if then:
+            safe(then)()
+        s.busy = None
+        report(s, err, ok_text)
+    threading.Thread(target=work, daemon=True).start()
+
+
+def start_refresh(obj):
+    if obj.refreshing:
+        return
+    obj.refreshing = True
+
+    def work():
+        try:
+            obj.refresh()
+        except Exception:
+            pass
+        finally:
+            obj.refreshing = False
+    threading.Thread(target=work, daemon=True).start()
+
+
+def fan_guard(s):
+    f, t = s.fan, s.cpu.temp
+    if not (f.controllable and f.level and f.level.isdigit() and int(f.level) < 7):
+        return
+    if t is None or t < FAN_SAFE_TEMP or time.time() < s.fan_guard:
+        return
+    s.fan_guard = time.time() + 30
+    err = write_sysfs([Fan.PATH], "level auto", None)
+    f.read()
+    report(s, f"¡{t:.0f} °C! " + ("pon el ventilador en auto" if err else "ventilador devuelto a auto"),
+           secs=8)
+
+
+@contextlib.contextmanager
+def suspended(scr):
+    curses.def_prog_mode()
+    curses.endwin()
+    print("\n  Esta acción necesita permisos de root (sudo).\n", flush=True)
+    try:
+        yield
+    finally:
+        curses.reset_prog_mode()
+        scr.clear()
+        scr.refresh()
+
+
+# ---------------------------------------------------------------- bucle
+
+def draw(scr, s):
+    scr.erase()
+    h, w = scr.getmaxyx()
+    if w < 46 or h < 16:
+        put(scr, 0, 0, "Ventana pequeña: mín. 46×16")
+        scr.refresh()
+        return
+
+    # título con pestañas
+    ta = title_attr()
+    put(scr, 0, 0, " " * (w - 1), ta)
+    x = 1 + put(scr, 0, 1, G["logo"] + " ", ta)
+    for i, name in enumerate(TABS):
+        x += put(scr, 0, x, f" {i + 1} {name} ", title_attr(i == s.tab)) + 1
+    right = time.strftime("%H:%M")
+    if s.bat:
+        right = f"{s.bat['pct']}%{' ' + G['bolt'] if s.bat['ac'] else ''}   {right}"
+    if x + len(right) + 3 < w:
+        put(scr, 0, w - 2 - len(right), right, ta)
+
+    (draw_system, draw_bt, draw_wifi)[s.tab](scr, s, h, w)
+
+    # mensaje / operación en curso
+    if s.busy:
+        put(scr, h - 2, 2, f"{spinner()} {s.busy}", C("cyan") | curses.A_BOLD)
+    elif s.msg:
+        put(scr, h - 2, 2, s.msg, (C("green") if s.msg_ok else C("red")) | curses.A_BOLD)
+
+    if s.modal:
+        draw_modal(scr, s, h, w)
+        help_bar(scr, h, (("Enter", "conectar"), ("Tab", "mostrar"), ("Esc", "cancelar")))
+    elif s.tab == 0:
+        help_bar(scr, h, (("Tab", "pestaña"), (G["ud"], "elegir"), (G["lr"], "ajustar"),
+                          ("m", "silenciar"), ("q", "salir")))
+    else:
+        help_bar(scr, h, (("Tab", "pestaña"), (G["lr"], "sección"), (G["ud"], "elegir"),
+                          ("Enter", "conectar"), ("p", "on/off"), ("r", "buscar"), ("q", "salir")))
+    scr.refresh()
+
+
+def refresh_system(s):
+    s.bl.read()
+    s.vol.read()
+    s.bat = read_battery()
+    s.cpu.read()
+    s.fan.read()
+
+
+def main(scr):
+    init_colors()
+    try:
+        curses.curs_set(0)
+    except curses.error:
+        pass
+    scr.keypad(True)
+
+    s = State()
+    s.bl, s.vol, s.prof = Backlight(), Volume(), detect_profile()
+    s.cpu, s.fan, s.bt, s.wifi = CpuInfo(), Fan(), Bluetooth(), Wifi()
+    s.tab = s.sel = 0
+    s.view = {t: dict(section=0, idx=[0, 0], key=[None, None]) for t in (1, 2)}
+    s.modal = s.busy = None
+    s.msg, s.msg_ok, s.msg_until = "", False, 0.0
+    s.fan_guard = 0.0
+    refresh_system(s)
+    if s.prof:
+        s.prof.read()
+    t_fast = time.time() + 1
+    t_slow = t_fast + 4
+    s.t_net = 0.0
+
+    try:
+        while True:
+            now = time.time()
+            if now >= t_fast:
+                refresh_system(s)
+                fan_guard(s)
+                t_fast = now + 1
+            if now >= t_slow:
+                if s.prof:
+                    s.prof.read()
+                t_slow = now + 5
+            if s.tab and now >= s.t_net:
+                start_refresh(s.bt if s.tab == 1 else s.wifi)
+                s.t_net = now + (1 if s.tab == 1 and s.bt.scanning else 2)
+            if s.msg and now > s.msg_until:
+                s.msg = ""
+
+            draw(scr, s)
+            animating = s.busy or s.bt.scanning or s.wifi.scanning or \
+                (s.tab == 1 and s.bt.powered is None) or (s.tab == 2 and s.wifi.enabled is None)
+            scr.timeout(100 if animating else 500)
+            try:
+                ch = scr.get_wch()
+            except curses.error:
+                continue
+
+            h, _ = scr.getmaxyx()
+            if s.modal:
+                keys_modal(s, ch)
+            elif ch in ("q", "Q"):
+                break
+            elif ch in ("\t", curses.KEY_BTAB, "1", "2", "3"):
+                if ch == "\t":
+                    s.tab = (s.tab + 1) % 3
+                elif ch == curses.KEY_BTAB:
+                    s.tab = (s.tab - 1) % 3
+                else:
+                    s.tab = int(ch) - 1
+                s.t_net = 0
+                if s.tab:
+                    enter_section(s, s.tab)
+            elif s.tab == 0:
+                keys_system(scr, s, ch, h)
+            else:
+                keys_net(scr, s, ch, h)
+    finally:
+        s.bt.stop_scan()
+
+
+def entry():
+    os.environ.setdefault("ESCDELAY", "25")
+    locale.setlocale(locale.LC_ALL, "")
+    if locale.getpreferredencoding(False).lower().replace("-", "") != "utf8":
+        G.update(ASCII_G)
+    try:
+        curses.wrapper(main)
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(entry())
