@@ -9,13 +9,17 @@ A terminal panel for controlling a ThinkPad L490 running Arch Linux. It is a sin
 | Tab | What it is for |
 | --- | --- |
 | **1 System** | Brightness, volume, CPU profile, fan, battery, busiest programs and processor |
-| **2 Bluetooth** | Paired devices and search for new ones |
-| **3 Wi-Fi** | Saved networks and search for new ones |
-| **4 Desktop** | Wallpaper in labwc, with a preview and optionally a different picture per monitor |
+| **2 Bluetooth** | Paired devices, their battery, and search for new ones |
+| **3 Wi-Fi** | Saved networks, sharing them as a QR code, and search for new ones |
+| **4 Desktop** | Wallpaper in labwc, with a preview and optionally a different picture per monitor or per day |
+
+The line under the tabs is the same in all of them. It says which programs are using the microphone or the camera, and the battery of the connected Bluetooth devices, with a warning at 20% or less.
 
 The Desktop tab only appears in a graphical session, and for now it only works with labwc.
 
 ![Desktop tab: list of pictures and wallpaper preview](screenshots/desktop.png)
+
+![Wi-Fi network shared as a QR code](screenshots/wifi-qr.png)
 
 _Screenshots taken on a test desktop with sample values._
 
@@ -33,6 +37,7 @@ Optional:
 | --- | --- |
 | `swaybg` | Setting the wallpaper from the Desktop tab |
 | `python-pillow` | Previewing pictures before choosing them (`imagemagick` or `ffmpeg` also work) |
+| `qrencode` | Sharing a Wi-Fi network as a QR code |
 | `power-profiles-daemon` | Changing the CPU profile without sudo |
 
 Then, from the repository folder:
@@ -54,6 +59,8 @@ The terminal must be at least 46×16.
 | `m` | Mute |
 | `p` | Turn Bluetooth or Wi-Fi on or off |
 | `r` | Search for devices or networks |
+| `s` | In Wi-Fi, share the selected saved network as a QR code |
+| `d` | While choosing a picture in Desktop, use the whole folder: a different picture each day |
 | `v` | In Desktop, switch the preview between blocks and letters |
 | `q` | Quit |
 
@@ -76,6 +83,20 @@ It is a hint about what is draining the battery, not a measurement: the screen, 
 ## Wallpaper
 
 The chosen wallpaper is saved in `~/.config/thinkpad-tui/fondo.sh`. The panel adds a line to labwc's `autostart` to set it again at login.
+
+With `d`, a folder is used instead of a single picture, and a different one is shown each day, in order. It works with the panel closed: `fondo.sh` stays in the background and changes the picture at midnight, or within a minute of waking up if the laptop was asleep. Subfolders are not included. To stop it, choose a single picture. With several monitors, some can change every day while others keep a fixed picture.
+
+## Microphone and camera
+
+The notice is checked every 3 seconds while the panel is open. The microphone is followed through PipeWire, and programs that only record what is playing are not counted. For the camera, any program that has it open counts, even if it is not recording at that moment. Programs of other users cannot be seen.
+
+## Sharing the Wi-Fi
+
+The QR code contains the password, so anyone who sees it can join. It is only shown on request and closes after 2 minutes. `Tab` also shows the password as text. Enterprise networks (802.1X) cannot be shared this way.
+
+## Bluetooth battery
+
+It only appears for connected devices that report it; some never do.
 
 ## Settings
 
