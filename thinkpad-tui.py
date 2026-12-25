@@ -1,31 +1,31 @@
 #!/usr/bin/env python3
 """
-thinkpad-tui — panel en terminal para el ThinkPad L490 con Arch Linux.
+thinkpad-tui — terminal panel for the ThinkPad L490 running Arch Linux.
 
-Pestañas
-  1 Sistema    brillo · volumen · perfil de CPU · ventilador · batería · procesador
-  2 Bluetooth  dispositivos memorizados y búsqueda de nuevos   (bluetoothctl)
-  3 Wi-Fi      redes guardadas y búsqueda de nuevas            (NetworkManager)
-  4 Desktop    fondo de pantalla en labwc; solo sale con interfaz gráfica  (swaybg)
+Tabs
+  1 System     brightness · volume · CPU profile · fan · battery · processor
+  2 Bluetooth  paired devices and search for new ones   (bluetoothctl)
+  3 Wi-Fi      saved networks and search for new ones   (NetworkManager)
+  4 Desktop    wallpaper in labwc; only shown in a graphical session  (swaybg)
 
-Dependencias:  brightnessctl  wireplumber  bluez  bluez-utils  networkmanager
+Dependencies:  brightnessctl  wireplumber  bluez  bluez-utils  networkmanager
 Desktop:       swaybg
-Opcional:      power-profiles-daemon   → perfil de CPU sin sudo
-               python-pillow (o imagemagick, o ffmpeg)   → ver las fotos antes de elegir
+Optional:      power-profiles-daemon   → CPU profile without sudo
+               python-pillow (or imagemagick, or ffmpeg)   → preview pictures before choosing
 
-El fondo se guarda en ~/.config/thinkpad-tui/fondo.sh, y una línea en el
-autostart de labwc lo vuelve a poner al iniciar sesión. Con varios monitores,
-←→ elige si la foto es para todos o solo para uno.
+The wallpaper is saved in ~/.config/thinkpad-tui/fondo.sh, and a line in labwc's
+autostart sets it again at login. With several monitors, ←→ chooses whether the
+picture is for all of them or just one.
 
-Ventilador: thinkpad_acpi trae el control apagado. Para activarlo:
+Fan: thinkpad_acpi ships with fan control disabled. To enable it:
     echo "options thinkpad_acpi fan_control=1" | sudo tee /etc/modprobe.d/thinkpad_acpi.conf
-y reinicia. Cambiar el nivel pide sudo. Si la CPU llega a 85 °C con un nivel
-manual bajo, el panel intenta devolver el ventilador a «auto».
+and reboot. Changing the level asks for sudo. If the CPU reaches 85 °C with a low
+manual level, the panel tries to put the fan back on "auto".
 
-Teclas:  Tab / 1 2 3 4 pestaña   ↑↓ elegir   ←→ ajustar o sección   Enter conectar
-         m silenciar   p encender/apagar   r buscar   q salir
-         en Desktop: v cambia la vista previa entre bloques y letras
-Entorno: BTUI_STEP=5 (paso en %)   BTUI_BACKLIGHT=intel_backlight
+Keys:  Tab / 1 2 3 4 tab   ↑↓ select   ←→ adjust or section   Enter connect
+       m mute   p on/off   r search   q quit
+       in Desktop: v switches the preview between blocks and letters
+Environment: BTUI_STEP=5 (step in %)   BTUI_BACKLIGHT=intel_backlight
 """
 
 import contextlib
@@ -45,9 +45,9 @@ import threading
 import time
 
 STEP = int(os.environ.get("BTUI_STEP", "5"))
-BRIGHT_MIN = 1            # nunca a 0 %: en el L490 eso apaga el panel
-FAN_SAFE_TEMP = 85        # °C a partir de los que se fuerza el ventilador a auto
-TABS = ("Sistema", "Bluetooth", "Wi-Fi", "Desktop")
+BRIGHT_MIN = 1            # never 0 %: on the L490 that turns the panel off
+FAN_SAFE_TEMP = 85        # °C from which the fan is forced back to auto
+TABS = ("System", "Bluetooth", "Wi-Fi", "Desktop")
 
 G = dict(full="█", empty="█", empty_nc="░", spark="▁▂▃▄▅▆▇█", sig="▂▄▆█",
          spin="⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏", sel="▶", logo="◆", bolt="↯", dot="·", sep="─",
@@ -59,7 +59,7 @@ ASCII_G = dict(full="#", empty="-", empty_nc="-", spark="_.-=#", sig=".oO#",
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
-# ---------------------------------------------------------------- utilidades
+# ---------------------------------------------------------------- utilities
 
 def run(*cmd, timeout=5, input=None):
     io = dict(input=input) if input is not None else dict(stdin=subprocess.DEVNULL)
@@ -100,7 +100,7 @@ def clamp(v, lo, hi):
 
 
 def clean(text):
-    """Quita caracteres de control (un SSID raro no debe romper la pantalla)."""
+    """Strips control characters (an odd SSID must not break the screen)."""
     return "".join(c if c.isprintable() else "?" for c in text)
 
 
@@ -110,7 +110,7 @@ def step_choice(opts, cur, delta):
     return None if j == i else opts[j]
 
 
-# ---------------------------------------------------------------- brillo
+# ---------------------------------------------------------------- brightness
 
 class Backlight:
     BASE = "/sys/class/backlight"
@@ -138,7 +138,7 @@ class Backlight:
 
     def set(self, pct):
         if not self.name:
-            return "no hay pantalla con brillo ajustable"
+            return "no display with adjustable brightness"
         pct = clamp(pct, BRIGHT_MIN, 100)
         err = None
         if shutil.which("brightnessctl"):
@@ -151,21 +151,21 @@ class Backlight:
                 with open(self._path("brightness"), "w") as f:
                     f.write(str(round(mx * pct / 100)))
             except OSError:
-                err = "instala brightnessctl:  sudo pacman -S brightnessctl"
+                err = "install brightnessctl:  sudo pacman -S brightnessctl"
         self.read()
         return err
 
 
-# ---------------------------------------------------------------- volumen
+# ---------------------------------------------------------------- volume
 
 class Volume:
     def __init__(self):
         if shutil.which("wpctl"):
-            self.kind, self.desc = "wpctl", "PipeWire · salida por defecto"
+            self.kind, self.desc = "wpctl", "PipeWire · default output"
         elif shutil.which("pactl"):
-            self.kind, self.desc = "pactl", "PulseAudio · salida por defecto"
+            self.kind, self.desc = "pactl", "PulseAudio · default output"
         else:
-            self.kind, self.desc = None, "instala wireplumber (wpctl)"
+            self.kind, self.desc = None, "install wireplumber (wpctl)"
         self.pct, self.muted = None, False
 
     def read(self):
@@ -191,7 +191,7 @@ class Volume:
         elif self.kind == "pactl":
             p = run("pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{pct}%")
         else:
-            return "sin control de volumen: sudo pacman -S wireplumber"
+            return "no volume control: sudo pacman -S wireplumber"
         self.read()
         return None if ok(p) else first_err(p)
 
@@ -201,12 +201,12 @@ class Volume:
         elif self.kind == "pactl":
             p = run("pactl", "set-sink-mute", "@DEFAULT_SINK@", "toggle")
         else:
-            return "sin control de volumen"
+            return "no volume control"
         self.read()
         return None if ok(p) else first_err(p)
 
 
-# ---------------------------------------------------------------- batería
+# ---------------------------------------------------------------- battery
 
 def read_battery():
     base = "/sys/class/power_supply"
@@ -218,7 +218,7 @@ def read_battery():
     for n in names:
         p = os.path.join(base, n)
         typ = read_str(p + "/type")
-        if typ == "Battery" and read_str(p + "/scope") != "Device":   # fuera ratones, etc.
+        if typ == "Battery" and read_str(p + "/scope") != "Device":   # skip mice, etc.
             bats.append(p)
         elif typ == "Mains":
             ac = ac or read_str(p + "/online") == "1"
@@ -232,7 +232,7 @@ def read_battery():
         states.append(read_str(p + "/status") or "Unknown")
         en, ef, ed = (read_int(p + f) for f in ("/energy_now", "/energy_full", "/energy_full_design"))
         pw = read_int(p + "/power_now")
-        if en is None:                       # baterías que informan en µAh
+        if en is None:                       # batteries that report in µAh
             v = read_int(p + "/voltage_min_design") or read_int(p + "/voltage_now") or 0
             cn, cf, cd = (read_int(p + f) for f in ("/charge_now", "/charge_full", "/charge_full_design"))
             en, ef, ed = ((c or 0) * v // 1_000_000 for c in (cn, cf, cd))
@@ -270,7 +270,7 @@ def read_battery():
                 health=round(100 * e_full / e_design) if e_design else None)
 
 
-# ---------------------------------------------------------------- procesador
+# ---------------------------------------------------------------- processor
 
 class CpuInfo:
     CPU = "/sys/devices/system/cpu"
@@ -292,7 +292,7 @@ class CpuInfo:
         txt = read_str("/proc/cpuinfo") or ""
         m = re.search(r"^model name\s*:\s*(.+)$", txt, re.M)
         c = re.search(r"^cpu cores\s*:\s*(\d+)$", txt, re.M)
-        name = "procesador"
+        name = "processor"
         if m:
             name = re.sub(r"\((?:R|TM)\)", "", m.group(1), flags=re.I)
             name = re.sub(r"\s*@.*$|\s+with\s.*$|\bCPU\b|\bProcessor\b", "", name)
@@ -347,11 +347,11 @@ class CpuInfo:
         self.fan = read_int(self.fan_path) if self.fan_path else None
 
 
-# ---------------------------------------------------------------- escritura root
+# ---------------------------------------------------------------- root writes
 
 def write_sysfs(files, value, suspend):
-    """Escribe en sysfs/proc; sin permiso usa sudo tee.
-    suspend=None → sudo -n (sin preguntar, para acciones automáticas)."""
+    """Writes to sysfs/proc; without permission it uses sudo tee.
+    suspend=None → sudo -n (no prompt, for automatic actions)."""
     try:
         for f in files:
             with open(f, "w") as fh:
@@ -360,32 +360,32 @@ def write_sysfs(files, value, suspend):
     except PermissionError:
         pass
     except OSError as e:
-        return f"no se pudo escribir: {e.strerror}"
+        return f"could not write: {e.strerror}"
     if not shutil.which("sudo"):
-        return "sin permisos: ejecuta como root"
+        return "no permission: run as root"
     if suspend is None:
         p = run("sudo", "-n", "tee", *files, input=value)
-        return None if ok(p) else "sin permisos (sudo pide contraseña)"
+        return None if ok(p) else "no permission (sudo asks for a password)"
     try:
         with suspend():
             p = subprocess.run(["sudo", "tee", *files], input=value, text=True,
                                stdout=subprocess.DEVNULL)
     except KeyboardInterrupt:
-        return "cancelado"
+        return "canceled"
     except OSError as e:
         return str(e)
-    return None if p.returncode == 0 else "sudo falló o se canceló"
+    return None if p.returncode == 0 else "sudo failed or was canceled"
 
 
-# ---------------------------------------------------------------- ventilador
+# ---------------------------------------------------------------- fan
 
-FAN_HINT = "control del ventilador desactivado: activa fan_control=1 (mira la cabecera del script)"
+FAN_HINT = "fan control disabled: enable fan_control=1 (see the top of the script)"
 
 
 class Fan:
     PATH = "/proc/acpi/ibm/fan"
     OPTIONS = ["auto", "1", "2", "3", "4", "5", "6", "7", "full-speed"]
-    LABELS = {"auto": "auto", "full-speed": "máx"}
+    LABELS = {"auto": "auto", "full-speed": "max"}
 
     def __init__(self):
         self.present = os.path.exists(self.PATH)
@@ -401,7 +401,7 @@ class Fan:
         self.speed = int(sp.group(1)) if sp else None
         lvl = lv.group(1) if lv else None
         self.level = "full-speed" if lvl == "disengaged" else lvl
-        self.controllable = "commands:" in txt      # solo aparece con fan_control=1
+        self.controllable = "commands:" in txt      # only present with fan_control=1
 
     def set(self, level, suspend):
         if not self.controllable:
@@ -411,7 +411,7 @@ class Fan:
         return err
 
 
-# ---------------------------------------------------------------- perfil CPU
+# ---------------------------------------------------------------- CPU profile
 
 ORDER = ["power-saver", "low-power", "power", "quiet", "cool", "powersave",
          "balance_power", "balanced", "balance_performance",
@@ -419,11 +419,11 @@ ORDER = ["power-saver", "low-power", "power", "quiet", "cool", "powersave",
          "userspace", "performance"]
 
 LABELS = {
-    "power-saver": "ahorro", "low-power": "ahorro", "quiet": "silencio",
-    "cool": "frío", "balanced": "equilibrado", "balanced-performance": "eq+",
-    "performance": "rendimiento",
-    "power": "ahorro máx", "balance_power": "ahorro",
-    "balance_performance": "equilibrado",
+    "power-saver": "saver", "low-power": "saver", "quiet": "quiet",
+    "cool": "cool", "balanced": "balanced", "balanced-performance": "bal+",
+    "performance": "performance",
+    "power": "max saver", "balance_power": "saver",
+    "balance_performance": "balanced",
 }
 
 
@@ -432,7 +432,7 @@ def order_key(o):
 
 
 class PPD:
-    desc = "vía power-profiles-daemon"
+    desc = "via power-profiles-daemon"
 
     def __init__(self):
         p = run("powerprofilesctl", "list")
@@ -478,7 +478,7 @@ def detect_profile():
     pp = "/sys/firmware/acpi/platform_profile"
     choices = read_str(pp + "_choices")
     if read_str(pp) and choices:
-        return Sysfs("vía platform_profile (ACPI) · pide sudo", [pp],
+        return Sysfs("via platform_profile (ACPI) · asks for sudo", [pp],
                      sorted(choices.split(), key=order_key))
 
     cpu = "/sys/devices/system/cpu"
@@ -494,12 +494,12 @@ def detect_profile():
                 if gov and opt != "performance" and read_str(gov[0]) == "performance":
                     return write_sysfs(gov, "powersave", suspend)
                 return None
-            return Sysfs(f"vía {drv} EPP · pide sudo", epp, av, pre)
+            return Sysfs(f"via {drv} EPP · asks for sudo", epp, av, pre)
 
     if gov:
         av = (read_str(cpu + "/cpu0/cpufreq/scaling_available_governors") or "").split()
         if av:
-            return Sysfs(f"vía {drv} governor · pide sudo", gov, sorted(av, key=order_key))
+            return Sysfs(f"via {drv} governor · asks for sudo", gov, sorted(av, key=order_key))
     return None
 
 
@@ -507,21 +507,21 @@ def detect_profile():
 
 BT_DEV = re.compile(r"^Device\s+([0-9A-Fa-f:]{17})[ \t]*(.*)$", re.M)
 BT_KINDS = {
-    "audio-headset": "auriculares", "audio-headphones": "auriculares",
-    "audio-card": "altavoz", "input-mouse": "ratón", "input-keyboard": "teclado",
-    "input-gaming": "mando", "input-tablet": "tableta", "phone": "móvil",
-    "computer": "ordenador", "video-display": "pantalla",
-    "multimedia-player": "reproductor",
+    "audio-headset": "headphones", "audio-headphones": "headphones",
+    "audio-card": "speaker", "input-mouse": "mouse", "input-keyboard": "keyboard",
+    "input-gaming": "gamepad", "input-tablet": "tablet", "phone": "phone",
+    "computer": "computer", "video-display": "display",
+    "multimedia-player": "player",
 }
 BT_ERRORS = (
-    ("page-timeout", "no responde: ¿está encendido y cerca?"),
-    ("not available", "no está disponible: ¿encendido y cerca?"),
-    ("authenticationfailed", "no se pudo emparejar (¿pide un PIN?)"),
-    ("authenticationcanceled", "emparejamiento cancelado"),
-    ("authenticationrejected", "el dispositivo rechazó el emparejamiento"),
-    ("blocked", "bloqueado por rfkill"),
-    ("not ready", "el Bluetooth está apagado"),
-    ("profile-unavailable", "sin perfil compatible (¿falta wireplumber?)"),
+    ("page-timeout", "no response: is it on and nearby?"),
+    ("not available", "not available: is it on and nearby?"),
+    ("authenticationfailed", "could not pair (does it need a PIN?)"),
+    ("authenticationcanceled", "pairing canceled"),
+    ("authenticationrejected", "the device rejected the pairing"),
+    ("blocked", "blocked by rfkill"),
+    ("not ready", "Bluetooth is off"),
+    ("profile-unavailable", "no compatible profile (is wireplumber missing?)"),
 )
 
 
@@ -538,7 +538,7 @@ def bt_error(out):
 class Bluetooth:
     def __init__(self):
         self.available = bool(shutil.which("bluetoothctl"))
-        self.error = None if self.available else "instala bluez-utils:  sudo pacman -S bluez bluez-utils"
+        self.error = None if self.available else "install bluez-utils:  sudo pacman -S bluez bluez-utils"
         self.powered = None
         self.paired, self.found, self.hidden = [], [], 0
         self.refreshing = False
@@ -562,10 +562,10 @@ class Bluetooth:
             return
         show = self._ctl("show", timeout=4)
         if show is None:
-            self.error, self.powered = "bluetooth no responde:  sudo systemctl enable --now bluetooth", None
+            self.error, self.powered = "bluetooth is not responding:  sudo systemctl enable --now bluetooth", None
             return
         if "Controller" not in show:
-            self.error, self.powered = "no se encuentra el adaptador Bluetooth", None
+            self.error, self.powered = "no Bluetooth adapter found", None
             return
         self.error = None
         self.powered = bool(re.search(r"Powered:\s*yes", show))
@@ -593,7 +593,7 @@ class Bluetooth:
             if mac in known:
                 continue
             if not name or name.replace("-", ":").upper() == mac:
-                hidden += 1             # sin nombre: casi siempre balizas BLE
+                hidden += 1             # unnamed: almost always BLE beacons
                 continue
             found.append(dict(mac=mac, name=name))
         found.sort(key=lambda d: d["name"].lower())
@@ -620,7 +620,7 @@ class Bluetooth:
     @staticmethod
     def _result(out, ok_words):
         if out is None:
-            return "bluetoothctl no respondió (tiempo agotado)"
+            return "bluetoothctl did not respond (timed out)"
         return None if any(w in out for w in ok_words) else bt_error(out)
 
     def connect(self, mac):
@@ -648,17 +648,17 @@ class Bluetooth:
 # ---------------------------------------------------------------- Wi-Fi
 
 WIFI_ERRORS = (
-    ("secrets were required", "contraseña incorrecta"),
-    ("property is invalid", "contraseña no válida (mínimo 8 caracteres)"),
-    ("no network with ssid", "la red ya no está a la vista"),
-    ("not authorized", "sin permisos (polkit)"),
-    ("insufficient privileges", "sin permisos (polkit)"),
-    ("timeout", "tiempo agotado"),
+    ("secrets were required", "wrong password"),
+    ("property is invalid", "invalid password (at least 8 characters)"),
+    ("no network with ssid", "the network is no longer in range"),
+    ("not authorized", "no permission (polkit)"),
+    ("insufficient privileges", "no permission (polkit)"),
+    ("timeout", "timed out"),
 )
 
 
 def nm_fields(line):
-    """Separa una línea de `nmcli -t` respetando los ':' escapados."""
+    """Splits an `nmcli -t` line, honoring escaped ':'."""
     return [clean(p.replace("\\:", ":").replace("\\\\", "\\"))
             for p in re.split(r"(?<!\\):", line)]
 
@@ -666,7 +666,7 @@ def nm_fields(line):
 class Wifi:
     def __init__(self):
         self.available = bool(shutil.which("nmcli"))
-        self.error = None if self.available else "instala NetworkManager:  sudo pacman -S networkmanager"
+        self.error = None if self.available else "install NetworkManager:  sudo pacman -S networkmanager"
         self.enabled = self.iface = self.active = self.ip = None
         self.saved, self.found = [], []
         self.refreshing = self.scanning = False
@@ -679,7 +679,7 @@ class Wifi:
             return
         p = self._nm("radio", "wifi")
         if not ok(p):
-            self.error = "NetworkManager no responde:  sudo systemctl enable --now NetworkManager"
+            self.error = "NetworkManager is not responding:  sudo systemctl enable --now NetworkManager"
             return
         self.error = None
         self.enabled = p.stdout.strip() == "enabled"
@@ -735,7 +735,7 @@ class Wifi:
     @staticmethod
     def _result(p):
         if p is None:
-            return "nmcli no respondió (tiempo agotado)"
+            return "nmcli did not respond (timed out)"
         if p.returncode == 0:
             return None
         low = ((p.stderr or "") + (p.stdout or "")).lower()
@@ -764,14 +764,14 @@ class Wifi:
         return self._result(self._nm("radio", "wifi", "on" if on else "off"))
 
 
-# ---------------------------------------------------------------- colores
+# ---------------------------------------------------------------- colors
 
 HAS_COLOR = False
 HAS256 = False
 DEFAULT_BG = -1
 _pairs = {}
 
-THEME = {            # (256 colores, 8 colores)
+THEME = {            # (256 colors, 8 colors)
     "accent": (213, curses.COLOR_MAGENTA),
     "text":   (252, curses.COLOR_WHITE),
     "dim":    (244, curses.COLOR_WHITE),
@@ -849,7 +849,7 @@ def spinner():
     return sp[int(time.time() * 10) % len(sp)]
 
 
-# ---------------------------------------------------------------- dibujo: piezas
+# ---------------------------------------------------------------- drawing: parts
 
 def put(scr, y, x, text, attr=0):
     h, w = scr.getmaxyx()
@@ -904,10 +904,10 @@ def geometry(w):
     return xl, xb, barw, xb + barw + 2
 
 
-# ---------------------------------------------------------------- pestaña Sistema
+# ---------------------------------------------------------------- System tab
 
 def system_rows(h):
-    return 4 if h >= 23 else 3          # la fila del ventilador solo si cabe
+    return 4 if h >= 23 else 3          # the fan row only if it fits
 
 
 def draw_system(scr, s, h, w):
@@ -919,23 +919,23 @@ def draw_system(scr, s, h, w):
         put(scr, y, 2, G["sel"] if sel else " ", C("accent") | curses.A_BOLD)
         put(scr, y, xl, text, (C("accent") | curses.A_BOLD) if sel else C("text"))
 
-    # brillo
+    # brightness
     y = 2
-    label(y, 0, "Brillo")
+    label(y, 0, "Brightness")
     if s.bl.pct is None:
-        put(scr, y, xb, "no disponible", hint)
-        put(scr, y + 1, xb, "no hay nada en /sys/class/backlight", hint)
+        put(scr, y, xb, "not available", hint)
+        put(scr, y + 1, xb, "nothing in /sys/class/backlight", hint)
     else:
         pal = palette("bright")
         bar(scr, y, xb, barw, s.bl.pct, pal)
         put(scr, y, xp, f"{s.bl.pct:3d}%", color(pal[-1]) | curses.A_BOLD)
         put(scr, y + 1, xb, s.bl.name, hint)
 
-    # volumen
+    # volume
     y = 5
-    label(y, 1, "Volumen")
+    label(y, 1, "Volume")
     if s.vol.pct is None:
-        put(scr, y, xb, "no disponible", hint)
+        put(scr, y, xb, "not available", hint)
     else:
         pal = palette("vol")
         bar(scr, y, xb, barw, s.vol.pct, pal, solid=C("dim") if s.vol.muted else None)
@@ -945,12 +945,12 @@ def draw_system(scr, s, h, w):
             put(scr, y, xp, f"{s.vol.pct:3d}%", color(pal[-1]) | curses.A_BOLD)
     put(scr, y + 1, xb, s.vol.desc, hint)
 
-    # perfil de CPU
+    # CPU profile
     y = 8
     label(y, 2, "CPU")
     pr = s.prof
     if not pr or not pr.options:
-        put(scr, y, xb, "sin control", hint)
+        put(scr, y, xb, "no control", hint)
         put(scr, y + 1, xb, "sudo pacman -S power-profiles-daemon", hint)
     else:
         pal, n, x = palette("prof"), len(pr.options), xb
@@ -963,65 +963,65 @@ def draw_system(scr, s, h, w):
             put(scr, y, x, f"({pr.cur})", hint)
         put(scr, y + 1, xb, pr.desc, hint)
 
-    # batería
+    # battery
     put(scr, 11, 2, G["sep"] * (w - 4), C("empty"))
     y = 12
-    put(scr, y, xl, "Batería", C("text"))
+    put(scr, y, xl, "Battery", C("text"))
     b = s.bat
     if not b:
-        put(scr, y, xb, "no se detecta batería", hint)
+        put(scr, y, xb, "no battery detected", hint)
     else:
         lvl = "green" if b["pct"] >= 50 or b["status"] == "Charging" else "yellow" if b["pct"] >= 20 else "red"
         battr = C(lvl)
         bar(scr, y, xb, barw, b["pct"], None, solid=battr)
         put(scr, y, xp, f"{b['pct']:3d}%", battr | curses.A_BOLD)
-        st = {"Charging": (f"{G['bolt']} cargando", "green"),
-              "Discharging": ("descargando", "yellow" if b["pct"] >= 20 else "red"),
-              "Full": ("llena", "green"),
-              "Not charging": ("en pausa", "cyan")}.get(b["status"], (b["status"].lower(), "dim"))
+        st = {"Charging": (f"{G['bolt']} charging", "green"),
+              "Discharging": ("discharging", "yellow" if b["pct"] >= 20 else "red"),
+              "Full": ("full", "green"),
+              "Not charging": ("not charging", "cyan")}.get(b["status"], (b["status"].lower(), "dim"))
         put(scr, y, xp + 6, st[0], C(st[1]))
 
         parts = []
         if b["watts"]:
             parts.append(f"{b['watts']:.1f} W")
         if b["hours"] is not None and b["hours"] < 48:
-            parts.append(("quedan " if b["status"] == "Discharging" else "llena en ")
-                         + fmt_hours(b["hours"]))
+            parts.append(fmt_hours(b["hours"])
+                         + (" left" if b["status"] == "Discharging" else " to full"))
         if b["health"]:
-            parts.append(f"salud {b['health']}%")
-        parts.append("enchufado" if b["ac"] else "a batería")
+            parts.append(f"health {b['health']}%")
+        parts.append("plugged in" if b["ac"] else "on battery")
         put(scr, y + 1, xb, f" {G['dot']} ".join(parts), hint)
 
     if h < 23:
         return
 
-    # procesador
+    # processor
     cpu = s.cpu
     put(scr, 14, 2, G["sep"] * (w - 4), C("empty"))
-    put(scr, 15, xl, "Procesador", C("text"))
+    put(scr, 15, xl, "Processor", C("text"))
     x = xb + put(scr, 15, xb, cpu.model, C("text") | curses.A_BOLD)
-    cores = f"{cpu.cores} núcleos / " if cpu.cores else ""
-    put(scr, 15, x, f"  {cores}{cpu.threads} hilos", hint)
+    cores = f"{cpu.cores} cores / " if cpu.cores else ""
+    put(scr, 15, x, f"  {cores}{cpu.threads} threads", hint)
 
-    put(scr, 16, xl, "Uso", hint)
+    put(scr, 16, xl, "Usage", hint)
     if cpu.usage is None:
-        put(scr, 16, xb, "midiendo…", hint)
+        put(scr, 16, xb, "measuring…", hint)
     else:
         pal = palette("prof")
         bar(scr, 16, xb, barw, cpu.usage, pal)
         lvl = pal[min(len(pal) - 1, cpu.usage * len(pal) // 101)]
         put(scr, 16, xp, f"{cpu.usage:3d}%", color(lvl) | curses.A_BOLD)
 
-    put(scr, 17, xl, "Frecuencia", hint)
-    put(scr, 18, xl, "Por hilo", hint)
+    put(scr, 17, xl, "Frequency", hint)
+    put(scr, 18, xl, "Per thread", hint)
     if not cpu.freqs or not cpu.fmax:
-        put(scr, 17, xb, "no disponible", hint)
+        put(scr, 17, xb, "not available", hint)
     else:
         pal = palette("freq")
         avg = sum(cpu.freqs) / len(cpu.freqs)
         bar(scr, 17, xb, barw, 100 * avg / cpu.fmax, pal)
         x = xp + put(scr, 17, xp, f"{avg / 1e6:.1f} GHz", color(pal[-1]) | curses.A_BOLD)
-        put(scr, 17, x + 1, f"máx {cpu.fmax / 1e6:.1f}", hint)
+        put(scr, 17, x + 1, f"max {cpu.fmax / 1e6:.1f}", hint)
         sp = G["spark"]
         for i, f in enumerate(cpu.freqs):
             r = min(1.0, f / cpu.fmax)
@@ -1030,16 +1030,16 @@ def draw_system(scr, s, h, w):
 
     put(scr, 19, xl, "Temp.", hint)
     if cpu.temp is None:
-        put(scr, 19, xb, "sin sensor", hint)
+        put(scr, 19, xb, "no sensor", hint)
     else:
         t = cpu.temp
         tattr = C("green" if t < 60 else "yellow" if t < 80 else "red")
         bar(scr, 19, xb, barw, (t - 30) * 100 / 70, None, solid=tattr)
         put(scr, 19, xp, f"{t:.0f} °C", tattr | curses.A_BOLD)
 
-    # ventilador (control)
+    # fan (control)
     y = 20
-    label(y, 3, "Ventilador")
+    label(y, 3, "Fan")
     fan = s.fan
     rpm = fan.speed if fan.speed is not None else cpu.fan
     x = xb
@@ -1053,13 +1053,13 @@ def draw_system(scr, s, h, w):
                 attr = hint if fan.controllable else C("empty")
             x += put(scr, y, x, f" {Fan.LABELS.get(o, o)} ", attr)
         if fan.level not in Fan.OPTIONS:
-            x += put(scr, y, x + 1, f"(nivel {fan.level})", C("yellow")) + 1
+            x += put(scr, y, x + 1, f"(level {fan.level})", C("yellow")) + 1
     elif rpm is None:
-        put(scr, y, x, "no disponible", hint)
+        put(scr, y, x, "not available", hint)
     if rpm is not None:
-        x += 1 + put(scr, y, x + 1, f"{rpm} rpm" if rpm else "parado", hint)
+        x += 1 + put(scr, y, x + 1, f"{rpm} rpm" if rpm else "stopped", hint)
     if fan.present and not fan.controllable:
-        put(scr, y, x + 1, "· solo lectura", hint)
+        put(scr, y, x + 1, "· read-only", hint)
 
 
 def keys_system(scr, s, ch, h):
@@ -1079,19 +1079,19 @@ def keys_system(scr, s, ch, h):
         return
     suspend = lambda: suspended(scr)
     if s.sel == 0:
-        report(s, s.bl.set(s.bl.pct + delta * STEP) if s.bl.pct is not None else "brillo no disponible")
+        report(s, s.bl.set(s.bl.pct + delta * STEP) if s.bl.pct is not None else "brightness not available")
     elif s.sel == 1:
-        report(s, s.vol.set(s.vol.pct + delta * STEP) if s.vol.pct is not None else "volumen no disponible")
+        report(s, s.vol.set(s.vol.pct + delta * STEP) if s.vol.pct is not None else "volume not available")
     elif s.sel == 2:
         if not s.prof or not s.prof.options:
-            report(s, "sin control de perfil:  sudo pacman -S power-profiles-daemon")
+            report(s, "no profile control:  sudo pacman -S power-profiles-daemon")
         else:
             new = step_choice(s.prof.options, s.prof.cur, delta)
             if new:
                 report(s, s.prof.set(new, suspend))
     elif s.sel == 3:
         if not s.fan.present:
-            report(s, "no hay /proc/acpi/ibm/fan (¿módulo thinkpad_acpi?)")
+            report(s, "no /proc/acpi/ibm/fan (is thinkpad_acpi loaded?)")
         elif not s.fan.controllable:
             report(s, FAN_HINT)
         else:
@@ -1100,10 +1100,10 @@ def keys_system(scr, s, ch, h):
                 report(s, s.fan.set(new, suspend))
 
 
-# ---------------------------------------------------------------- pestañas de red
+# ---------------------------------------------------------------- network tabs
 
 def cur_index(v, items, keyf):
-    """Mantiene la selección por clave aunque la lista se reordene."""
+    """Keeps the selection by key even if the list is reordered."""
     sec = v["section"]
     k = v["key"][sec]
     for i, it in enumerate(items):
@@ -1168,26 +1168,26 @@ def draw_bt(scr, s, h, w):
     if bt.error:
         draw_header(scr, "Bluetooth", [(bt.error, C("red"))])
     elif bt.powered is None:
-        draw_header(scr, "Bluetooth", [(f"{spinner()} leyendo…", C("dim"))])
+        draw_header(scr, "Bluetooth", [(f"{spinner()} reading…", C("dim"))])
     else:
         on = bt.powered
         n_conn = sum(d["connected"] for d in bt.paired)
-        parts = [(f"{G['on']} encendido" if on else f"{G['off']} apagado", C("green") if on else C("dim"))]
+        parts = [(f"{G['on']} on" if on else f"{G['off']} off", C("green") if on else C("dim"))]
         if on and n_conn:
-            parts.append((f"  {G['dot']} {n_conn} conectado{'s' if n_conn > 1 else ''}", C("dim")))
+            parts.append((f"  {G['dot']} {n_conn} connected", C("dim")))
         draw_header(scr, "Bluetooth", parts)
 
     extra = None
     if v["section"] == 1:
         if bt.scanning:
-            extra = (f"{spinner()} buscando…", C("cyan"))
+            extra = (f"{spinner()} searching…", C("cyan"))
         elif bt.hidden:
-            extra = (f"+{bt.hidden} sin nombre ocultos", C("dim"))
-    draw_sections(scr, [f"Memorizados ({len(bt.paired)})", "Buscar nuevos"], v["section"], extra)
+            extra = (f"+{bt.hidden} unnamed hidden", C("dim"))
+    draw_sections(scr, [f"Paired ({len(bt.paired)})", "Find new"], v["section"], extra)
 
     items = bt_items(s)
     sel = cur_index(v, items, lambda d: d["mac"])
-    col_status, col_bat, col_kind = w - 14, w - 20, w - 33
+    col_status, col_bat, col_kind = w - 15, w - 20, w - 33
     namew = max(8, col_kind - 5)
 
     def render(y, d, is_sel):
@@ -1198,18 +1198,18 @@ def draw_bt(scr, s, h, w):
             b = d["battery"]
             put(scr, y, col_bat, f"{b:3d}%", C("green" if b >= 50 else "yellow" if b >= 20 else "red"))
         if d.get("connected"):
-            put(scr, y, col_status, f"{G['on']} conectado", C("green") | curses.A_BOLD)
+            put(scr, y, col_status, f"{G['on']} connected", C("green") | curses.A_BOLD)
         elif is_sel:
-            put(scr, y, col_status, "Enter: conectar" if v["section"] == 0 else "Enter: emparejar", C("dim"))
+            put(scr, y, col_status, "Enter: connect" if v["section"] == 0 else "Enter: pair", C("dim"))
 
     if bt.powered is False:
-        empty = "Bluetooth apagado · pulsa p para encenderlo"
+        empty = "Bluetooth is off · press p to turn it on"
     elif v["section"] == 0:
-        empty = "No hay dispositivos memorizados · usa «Buscar nuevos» (→)"
+        empty = "No paired devices · use Find new (→)"
     elif bt.scanning:
-        empty = "Buscando dispositivos… pon el tuyo en modo emparejamiento"
+        empty = "Searching for devices… put yours in pairing mode"
     else:
-        empty = "No se ha encontrado nada · pulsa r para buscar otra vez"
+        empty = "Nothing found · press r to search again"
     draw_list(scr, h, items, sel, render, empty if not bt.error else "")
 
 
@@ -1226,26 +1226,26 @@ def draw_wifi(scr, s, h, w):
     if wf.error:
         draw_header(scr, "Wi-Fi", [(wf.error, C("red"))])
     elif wf.enabled is None:
-        draw_header(scr, "Wi-Fi", [(f"{spinner()} leyendo…", C("dim"))])
+        draw_header(scr, "Wi-Fi", [(f"{spinner()} reading…", C("dim"))])
     elif not wf.enabled:
-        draw_header(scr, "Wi-Fi", [(f"{G['off']} desactivado", C("dim"))])
+        draw_header(scr, "Wi-Fi", [(f"{G['off']} off", C("dim"))])
     else:
-        parts = [(f"{G['on']} activado", C("green"))]
+        parts = [(f"{G['on']} on", C("green"))]
         if wf.active:
             parts.append((f"  {G['dot']} ", C("dim")))
             parts.append((wf.active, C("text") | curses.A_BOLD))
             if wf.ip:
                 parts.append((f"  {G['dot']} {wf.ip}", C("dim")))
         else:
-            parts.append((f"  {G['dot']} sin conexión", C("dim")))
+            parts.append((f"  {G['dot']} not connected", C("dim")))
         draw_header(scr, "Wi-Fi", parts)
 
-    extra = (f"{spinner()} buscando…", C("cyan")) if v["section"] == 1 and wf.scanning else None
-    draw_sections(scr, [f"Guardadas ({len(wf.saved)})", "Buscar nuevas"], v["section"], extra)
+    extra = (f"{spinner()} searching…", C("cyan")) if v["section"] == 1 and wf.scanning else None
+    draw_sections(scr, [f"Saved ({len(wf.saved)})", "Find new"], v["section"], extra)
 
     items = wifi_items(s)
     sel = cur_index(v, items, wifi_key(s))
-    col_status, col_sec = w - 14, w - 27
+    col_status, col_sec = w - 15, w - 27
     namew = max(8, col_sec - 11)
 
     def render(y, d, is_sel):
@@ -1256,27 +1256,27 @@ def draw_wifi(scr, s, h, w):
         if sec:
             put(scr, y, col_sec, sec[:12], C("dim"))
         elif v["section"] == 1:
-            put(scr, y, col_sec, "abierta", C("yellow"))
+            put(scr, y, col_sec, "open", C("yellow"))
         if d.get("active"):
-            put(scr, y, col_status, f"{G['on']} conectado", C("green") | curses.A_BOLD)
+            put(scr, y, col_status, f"{G['on']} connected", C("green") | curses.A_BOLD)
         elif v["section"] == 0 and d.get("signal") is None:
-            put(scr, y, col_status, "no visible", C("dim"))
+            put(scr, y, col_status, "out of range", C("dim"))
         elif is_sel:
-            put(scr, y, col_status, "Enter: conectar", C("dim"))
+            put(scr, y, col_status, "Enter: connect", C("dim"))
 
     if wf.enabled is False:
-        empty = "Wi-Fi desactivado · pulsa p para activarlo"
+        empty = "Wi-Fi is off · press p to turn it on"
     elif v["section"] == 0:
-        empty = "No hay redes guardadas · usa «Buscar nuevas» (→)"
+        empty = "No saved networks · use Find new (→)"
     elif wf.scanning:
-        empty = "Buscando redes…"
+        empty = "Searching for networks…"
     else:
-        empty = "No se ve ninguna red nueva · pulsa r para buscar otra vez"
+        empty = "No new networks in range · press r to search again"
     draw_list(scr, h, items, sel, render, empty if not wf.error else "")
 
 
 def enter_section(s, tab):
-    """Al entrar en «Buscar nuevos» empieza a buscar solo."""
+    """Starts searching on its own when you open Find new."""
     if s.view[tab]["section"] != 1:
         return
     if tab == 1:
@@ -1308,7 +1308,7 @@ def keys_net(scr, s, ch, h):
         if v["section"] == 1:
             if tab == 1:
                 if not s.bt.powered:
-                    report(s, "enciende el Bluetooth con p")
+                    report(s, "turn Bluetooth on with p")
                 else:
                     s.bt.start_scan()
             elif not s.wifi.scanning:
@@ -1319,14 +1319,14 @@ def keys_net(scr, s, ch, h):
             report(s, obj.error)
         elif tab == 1:
             on = not s.bt.powered
-            start_task(s, "Encendiendo Bluetooth…" if on else "Apagando Bluetooth…",
+            start_task(s, "Turning Bluetooth on…" if on else "Turning Bluetooth off…",
                        lambda: s.bt.set_power(on), s.bt.refresh,
-                       "Bluetooth encendido" if on else "Bluetooth apagado")
+                       "Bluetooth on" if on else "Bluetooth off")
         else:
             on = not s.wifi.enabled
-            start_task(s, "Activando Wi-Fi…" if on else "Desactivando Wi-Fi…",
+            start_task(s, "Turning Wi-Fi on…" if on else "Turning Wi-Fi off…",
                        lambda: s.wifi.set_radio(on), s.wifi.refresh,
-                       "Wi-Fi activado" if on else "Wi-Fi desactivado")
+                       "Wi-Fi on" if on else "Wi-Fi off")
     elif ch in ("\n", "\r", curses.KEY_ENTER) and items:
         d = items[cur_index(v, items, keyf)]
         if tab == 1:
@@ -1338,37 +1338,37 @@ def keys_net(scr, s, ch, h):
 def enter_bt(s, d):
     bt = s.bt
     if not bt.powered:
-        report(s, "enciende el Bluetooth con p")
+        report(s, "turn Bluetooth on with p")
     elif s.view[1]["section"] == 0:
         if d["connected"]:
-            start_task(s, f"Desconectando {d['name']}…", lambda: bt.disconnect(d["mac"]),
-                       bt.refresh, f"{d['name']} desconectado")
+            start_task(s, f"Disconnecting {d['name']}…", lambda: bt.disconnect(d["mac"]),
+                       bt.refresh, f"{d['name']} disconnected")
         else:
-            start_task(s, f"Conectando a {d['name']}…", lambda: bt.connect(d["mac"]),
-                       bt.refresh, f"conectado a {d['name']}")
+            start_task(s, f"Connecting to {d['name']}…", lambda: bt.connect(d["mac"]),
+                       bt.refresh, f"connected to {d['name']}")
     else:
         def done():
             bt.refresh()
             if any(p["mac"] == d["mac"] for p in bt.paired):
                 v = s.view[1]
                 v["section"], v["key"][0] = 0, d["mac"]
-        start_task(s, f"Emparejando con {d['name']}…", lambda: bt.pair(d["mac"]),
-                   done, f"{d['name']} emparejado y conectado")
+        start_task(s, f"Pairing with {d['name']}…", lambda: bt.pair(d["mac"]),
+                   done, f"{d['name']} paired and connected")
 
 
 def enter_wifi(s, d):
     wf = s.wifi
     if not wf.enabled:
-        report(s, "activa el Wi-Fi con p")
+        report(s, "turn Wi-Fi on with p")
     elif s.view[2]["section"] == 0:
         if d["active"]:
-            start_task(s, f"Desconectando de {d['name']}…", lambda: wf.disconnect(d["uuid"]),
-                       wf.refresh, f"desconectado de {d['name']}")
+            start_task(s, f"Disconnecting from {d['name']}…", lambda: wf.disconnect(d["uuid"]),
+                       wf.refresh, f"disconnected from {d['name']}")
         else:
-            start_task(s, f"Conectando a {d['name']}…", lambda: wf.connect_saved(d["uuid"]),
-                       wf.refresh, f"conectado a {d['name']}")
+            start_task(s, f"Connecting to {d['name']}…", lambda: wf.connect_saved(d["uuid"]),
+                       wf.refresh, f"connected to {d['name']}")
     elif "802.1X" in d["security"]:
-        report(s, "las redes empresariales (802.1X) no están soportadas aquí")
+        report(s, "enterprise networks (802.1X) are not supported here")
     elif d["security"]:
         s.modal = dict(ssid=d["ssid"], buf="", show=False)
     else:
@@ -1382,11 +1382,11 @@ def connect_new_wifi(s, ssid, password):
         wf.refresh()
         if any(x["name"] == ssid for x in wf.saved):
             s.view[2]["section"] = 0
-    start_task(s, f"Conectando a {ssid}…", lambda: wf.connect_new(ssid, password),
-               done, f"conectado a {ssid}")
+    start_task(s, f"Connecting to {ssid}…", lambda: wf.connect_new(ssid, password),
+               done, f"connected to {ssid}")
 
 
-# ---------------------------------------------------------------- contraseña
+# ---------------------------------------------------------------- password
 
 def draw_modal(scr, s, h, w):
     m = s.modal
@@ -1401,13 +1401,13 @@ def draw_modal(scr, s, h, w):
         put(scr, by + i, bx + 1, " " * (bw - 2), body)
         put(scr, by + i, bx + bw - 1, vt, border)
     put(scr, by + 6, bx, bl + hz * (bw - 2) + br, border)
-    put(scr, by + 1, bx + 2, f"Contraseña de «{m['ssid']}»"[:bw - 4], C("accent") | curses.A_BOLD)
+    put(scr, by + 1, bx + 2, f"Password for {m['ssid']}"[:bw - 4], C("accent") | curses.A_BOLD)
     shown = m["buf"] if m["show"] else G["bullet"] * len(m["buf"])
     room = bw - 6
     field = (shown + "_")[-room:]
     put(scr, by + 3, bx + 2, "> ", C("dim"))
     put(scr, by + 3, bx + 4, field.ljust(room), C("text") | curses.A_BOLD)
-    put(scr, by + 5, bx + 2, "Enter conectar · Tab mostrar · Esc cancelar"[:bw - 4], C("dim"))
+    put(scr, by + 5, bx + 2, "Enter connect · Tab show · Esc cancel"[:bw - 4], C("dim"))
 
 
 def keys_modal(s, ch):
@@ -1426,7 +1426,7 @@ def keys_modal(s, ch):
         m["buf"] += ch
 
 
-# ---------------------------------------------------------------- escritorio
+# ---------------------------------------------------------------- desktop
 
 CONF_HOME = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
 APP_DIR = os.path.join(CONF_HOME, "thinkpad-tui")
@@ -1435,7 +1435,7 @@ OTHER_BG = ("awww-daemon", "swww-daemon", "hyprpaper", "wpaperd", "mpvpaper", "p
 
 
 def has_gui():
-    """¿Hay una sesión gráfica viva a la que podamos cambiarle el fondo?"""
+    """Is there a live graphical session whose wallpaper we can change?"""
     if os.environ.get("SSH_CONNECTION") or os.environ.get("TERM") == "linux":
         return False
     wl = os.environ.get("WAYLAND_DISPLAY")
@@ -1451,7 +1451,7 @@ def tilde(path):
 
 
 def my_procs():
-    """(pid, nombre, argumentos) de los procesos de este usuario."""
+    """(pid, name, arguments) of this user's processes."""
     for d in glob.glob("/proc/[0-9]*"):
         try:
             if os.stat(d).st_uid != os.getuid():
@@ -1465,7 +1465,7 @@ def my_procs():
 
 
 def arg_value(args, short, long):
-    """Último valor de una opción: -i X, -iX, --image X o --image=X."""
+    """Last value of an option: -i X, -iX, --image X or --image=X."""
     val = None
     for i, a in enumerate(args):
         if a in (short, long):
@@ -1478,8 +1478,8 @@ def arg_value(args, short, long):
 
 
 def wayland_outputs():
-    """Monitores conectados: [{name, model, ident, res}], en orden.
-    Se lo pregunta a labwc por su socket, así no hace falta instalar wlr-randr."""
+    """Connected monitors: [{name, model, ident, res}], in order.
+    It asks labwc over its socket, so wlr-randr is not needed."""
     path = os.path.join(os.environ.get("XDG_RUNTIME_DIR", ""), os.environ.get("WAYLAND_DISPLAY") or "wayland-0")
 
     def string(b, o):
@@ -1495,8 +1495,8 @@ def wayland_outputs():
             def send(obj, op, body):
                 sk.sendall(struct.pack("=II", obj, (len(body) + 8) << 16 | op) + body)
 
-            send(1, 1, struct.pack("=I", 2))        # get_registry → objeto 2
-            send(1, 0, struct.pack("=I", 3))        # sync → 3: fin de la lista
+            send(1, 1, struct.pack("=I", 2))        # get_registry → object 2
+            send(1, 0, struct.pack("=I", 3))        # sync → 3: end of the list
             next_id = 4
             last = 3
             while True:
@@ -1508,7 +1508,7 @@ def wayland_outputs():
                 obj, so = struct.unpack_from("=II", buf)
                 op, size = so & 0xffff, so >> 16
                 b, buf = buf[8:size], buf[size:]
-                if obj == 1 and op == 0:            # error de protocolo
+                if obj == 1 and op == 0:            # protocol error
                     return []
                 if obj == 2 and op == 0:            # global
                     gname = struct.unpack_from("=I", b)[0]
@@ -1542,15 +1542,15 @@ def wayland_outputs():
         return []
     for d in outs.values():
         if d["name"].startswith(("eDP", "LVDS", "DSI")):
-            d["model"] = "pantalla del portátil"
+            d["model"] = "laptop screen"
         elif d["model"] == "Unknown":
             d["model"] = ""
-    return sorted((d for d in outs.values() if d["name"]),      # la del portátil, primero
-                  key=lambda d: (d["model"] != "pantalla del portátil", d["name"]))
+    return sorted((d for d in outs.values() if d["name"]),      # the laptop's own, first
+                  key=lambda d: (d["model"] != "laptop screen", d["name"]))
 
 
 def swaybg_conf(args):
-    """Lo que muestra un swaybg: {salida: [imagen, color]}; «*» es cualquier otra."""
+    """What a swaybg shows: {output: [image, color]}; "*" is any other output."""
     conf, out = {}, "*"
     it = iter(args[1:])
     for a in it:
@@ -1571,14 +1571,15 @@ def swaybg_conf(args):
     return conf
 
 
-FONDO_SH = """#!/bin/sh
-# Generado por thinkpad-tui: pone el fondo de pantalla en labwc con swaybg.
-# Se reescribe cada vez que eliges un fondo; no hace falta editarlo.
-# datos: {data}
-modo=$1
+WALLPAPER_SH = """#!/bin/sh
+# Generated by thinkpad-tui: sets the labwc wallpaper with swaybg.
+# Rewritten every time you choose a wallpaper; no need to edit it.
+# data: {data}
+mode=$1
+[ "$mode" = inicio ] && mode=start    # autostart line written by v006/v007
 log="${{XDG_RUNTIME_DIR:-/tmp}}/thinkpad-tui-swaybg.log"
 
-# Una línea por monitor; «*» es cualquiera que no tenga foto propia.
+# One line per monitor; "*" is any monitor without its own picture.
 set --
 {lines}
 [ $# -gt 0 ] || exit 3
@@ -1587,36 +1588,36 @@ setsid swaybg "$@" >/dev/null 2>"$log" &
 new=$!
 sleep 1
 if ! kill -0 "$new" 2>/dev/null; then exit 4; fi
-if [ "$modo" != inicio ] && grep -q "Failed to load" "$log"; then kill "$new"; exit 5; fi
+if [ "$mode" != start ] && grep -q "Failed to load" "$log"; then kill "$new"; exit 5; fi
 
-# El nuevo ya se ve: fuera los anteriores, que si no se quedan debajo.
-quitar_otros() {{
+# The new one is up: remove the old ones, or they stay underneath.
+kill_others() {{
     for p in $(pgrep -u "$(id -u)" -x swaybg); do
         [ "$p" = "$new" ] || kill "$p" 2>/dev/null
     done
 }}
-quitar_otros
-# Al iniciar sesión, otro swaybg del autostart puede arrancar algo más tarde.
-if [ "$modo" = inicio ]; then sleep 3; quitar_otros; fi
+kill_others
+# At login, another swaybg from the autostart may start a little later.
+if [ "$mode" = start ]; then sleep 3; kill_others; fi
 exit 0
 """
 
 
 class Desktop:
-    SCRIPT = os.path.join(APP_DIR, "fondo.sh")
-    MARK = "# thinkpad-tui: fondo de pantalla"
+    SCRIPT = os.path.join(APP_DIR, "fondo.sh")     # name kept: autostarts from v006/v007 point here
+    MARK = "# thinkpad-tui: wallpaper"
 
     def __init__(self):
         self.present = has_gui()
         self.labwc = "labwc" in os.environ.get("XDG_CURRENT_DESKTOP", "").lower() \
             or bool(os.environ.get("LABWC_PID"))
         self.name = "labwc" if self.labwc else \
-            os.environ.get("XDG_CURRENT_DESKTOP") or "escritorio sin identificar"
+            os.environ.get("XDG_CURRENT_DESKTOP") or "unidentified desktop"
         self.loaded = self.refreshing = False
         self.outputs, self.conf, self.other = [], {}, None
         self.persistent = False
 
-    # --- qué fondo hay ahora
+    # --- current wallpaper
 
     def refresh(self):
         outputs = wayland_outputs()
@@ -1627,7 +1628,7 @@ class Desktop:
                 bgs.append((pid, args))
             elif name in OTHER_BG and (name != "pcmanfm" or "--desktop" in args):
                 other = name
-        for pid, args in sorted(bgs):           # el más nuevo tapa a los demás
+        for pid, args in sorted(bgs):           # the newest covers the others
             one = swaybg_conf(args)
             if "*" in one:
                 conf = {}
@@ -1639,13 +1640,13 @@ class Desktop:
                         pass
                 conf[names.get(out, out)] = (image, solid)
         live = {o: i for o, (i, _) in conf.items() if i}
-        # Puede faltar alguno guardado si su foto no estaba (p. ej. un USB sin montar).
+        # A saved one may be missing if its picture was not there (e.g. an unmounted USB drive).
         self.persistent = bool(live) and live.items() <= self._saved().items() and self._hooked()
         self.outputs, self.conf, self.other = outputs, conf, other
         self.loaded = True
 
     def shown(self, out=None):
-        """(imagen, color) que se ve en un monitor."""
+        """(image, color) shown on a monitor."""
         if out is None and self.outputs:
             out = self.outputs[0]["name"]
         return self.conf.get(out) or self.conf.get("*") or (None, None)
@@ -1653,15 +1654,15 @@ class Desktop:
     def _saved(self):
         txt = self._read(self.SCRIPT)
         try:
-            m = re.search(r"^# datos: (.*)$", txt, re.M)
+            m = re.search(r"^# (?:data|datos): (.*)$", txt, re.M)      # "datos": v007
             if m:
                 return dict(json.loads(m.group(1)))
-            m = re.search(r"^img=(.*?)^log=", txt, re.M | re.S)      # guardado por la v006
+            m = re.search(r"^img=(.*?)^log=", txt, re.M | re.S)      # saved by v006
             return {"*": shlex.split(m.group(1))[0]} if m else {}
         except (ValueError, IndexError):
             return {}
 
-    # --- autostart de labwc
+    # --- labwc autostart
 
     @staticmethod
     def _read(path):
@@ -1687,20 +1688,20 @@ class Desktop:
                    for l in self._read(self.autostart()).splitlines())
 
     def _hook(self):
-        """Añade una sola línea al autostart, sin tocar lo que ya tenga.
-        Va al principio: si algo del final se queda en primer plano, la nuestra ya corrió."""
+        """Adds a single line to the autostart, leaving the rest untouched.
+        It goes first: if something later stays in the foreground, ours has already run."""
         if self._hooked():
             return None
         path = self.autostart()
         q = shlex.quote(self.SCRIPT)
-        block = f"{self.MARK}\n[ -x {q} ] && {q} inicio &\n"
+        block = f"{self.MARK}\n[ -x {q} ] && {q} start &\n"
         existed = os.path.exists(path)
         old = self._read(path)
         if existed:
-            shutil.copy2(path, path + ".antes-de-thinkpad-tui")
+            shutil.copy2(path, path + ".before-thinkpad-tui")
         else:
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            # labwc solo lee el primer autostart: si hay uno del sistema, que siga corriendo.
+            # labwc only reads the first autostart: if there is a system one, keep it running.
             args = self._labwc_args()
             if not arg_value(args, "-C", "--config-dir") and not {"-m", "--merge-config"} & set(args):
                 for d in (os.environ.get("XDG_CONFIG_DIRS") or "/etc/xdg").split(":"):
@@ -1713,11 +1714,11 @@ class Desktop:
             new = first + "\n" + block + rest
         else:
             new = block + old
-        with open(path, "w", errors="surrogateescape") as f:   # respeta enlaces de dotfiles
+        with open(path, "w", errors="surrogateescape") as f:   # keeps dotfile symlinks
             f.write(new)
         return path
 
-    # --- poner el fondo
+    # --- set the wallpaper
 
     def _write_script(self, text):
         os.makedirs(APP_DIR, exist_ok=True)
@@ -1729,36 +1730,36 @@ class Desktop:
 
     def problem(self):
         if not self.labwc:
-            return f"de momento solo sé poner el fondo en labwc (esto es {self.name})"
+            return f"for now I can only set the wallpaper in labwc (this is {self.name})"
         if not shutil.which("swaybg"):
-            return "falta swaybg:  sudo pacman -S swaybg"
+            return "swaybg is missing:  sudo pacman -S swaybg"
         return None
 
     def _new_conf(self, image, out):
-        """Qué queda en cada monitor al poner la foto en uno (out) o en todos (None)."""
+        """What each monitor ends up with when setting the picture on one (out) or all (None)."""
         if out is None and len(self.outputs) > 1:
             return {"*": image}
-        # Lo guardado incluye los monitores ahora desconectados: no hay que perderlos.
+        # The saved data includes monitors that are unplugged now: do not lose them.
         conf = self._saved() if self.persistent else {o: i for o, (i, _) in self.conf.items() if i}
-        if out is None:                     # un solo monitor
+        if out is None:                     # a single monitor
             only = self.outputs[0]["name"] if self.outputs else None
             out = only if only in conf else "*"
         conf[out] = image
         return conf
 
     def set(self, image, out=None):
-        """Devuelve (error, aviso)."""
+        """Returns (error, notice)."""
         err = self.problem()
         if err:
             return err, None
         if not os.path.isfile(image):
-            return "la imagen ya no existe", None
+            return "the image no longer exists", None
         self.refresh()
         before = self._read(self.SCRIPT)
         conf = self._new_conf(image, out)
         lines = "\n".join(f'[ -f {q} ] && set -- "$@" -o {shlex.quote(o)} -m fill -i {q}'
                           for o, q in ((o, shlex.quote(i)) for o, i in sorted(conf.items())))
-        self._write_script(FONDO_SH.format(data=json.dumps(conf), lines=lines))
+        self._write_script(WALLPAPER_SH.format(data=json.dumps(conf), lines=lines))
         p = run("sh", self.SCRIPT, timeout=15)
         if not ok(p):
             if before:
@@ -1767,20 +1768,20 @@ class Desktop:
                 os.unlink(self.SCRIPT)
             code = p.returncode if p else None
             if code == 5:
-                hint = ": puede faltar webp-pixbuf-loader" if image.lower().endswith(".webp") else ""
-                return f"swaybg no sabe abrir esta imagen{hint}", None
-            return ("swaybg no ha podido arrancar" if code == 4 else "no se pudo poner el fondo"), None
+                hint = ": webp-pixbuf-loader may be missing" if image.lower().endswith(".webp") else ""
+                return f"swaybg cannot open this image{hint}", None
+            return ("swaybg could not start" if code == 4 else "could not set the wallpaper"), None
         try:
             added = self._hook()
         except OSError as e:
-            return f"fondo puesto, pero no se guardará: {tilde(self.autostart())}: {e.strerror}", None
-        return None, f"añadida una línea a {tilde(added)}" if added else None
+            return f"wallpaper set, but it will not be saved: {tilde(self.autostart())}: {e.strerror}", None
+        return None, f"added a line to {tilde(added)}" if added else None
 
 
-# ---------------------------------------------------------------- vista previa
+# ---------------------------------------------------------------- preview
 
 def decode_image(path, size=240):
-    """Miniatura (ancho, alto, bytes RGB), con lo que haya instalado; None si no se puede."""
+    """Thumbnail (width, height, RGB bytes) with whatever is installed; None if not possible."""
     try:
         from PIL import Image, ImageOps
         with Image.open(path) as im:
@@ -1791,7 +1792,7 @@ def decode_image(path, size=240):
             flat = Image.new("RGBA", im.size, (0, 0, 0, 255))
             flat.alpha_composite(im)
             return (*flat.size, flat.convert("RGB").tobytes())
-    except Exception:                   # sin Pillow, o formato que no conoce
+    except Exception:                   # no Pillow, or a format it does not know
         pass
     magick = shutil.which("magick") or shutil.which("convert")
     cmds = []
@@ -1804,7 +1805,7 @@ def decode_image(path, size=240):
                      "-f", "image2pipe", "-c:v", "ppm", "pipe:1"])
     for cmd in cmds:
         try:
-            with open(path, "rb") as f:     # por stdin: ningún nombre raro se interpreta
+            with open(path, "rb") as f:     # via stdin: no odd file name gets interpreted
                 p = subprocess.run(cmd, stdin=f, stdout=subprocess.PIPE,
                                    stderr=subprocess.DEVNULL, timeout=20)
         except (OSError, subprocess.TimeoutExpired):
@@ -1827,7 +1828,7 @@ def can_decode():
 
 
 def resample(thumb, cols, rows):
-    """Reduce la miniatura a cols×rows píxeles promediando cada zona."""
+    """Shrinks the thumbnail to cols×rows pixels, averaging each area."""
     w, h, d = thumb
     out = []
     for r in range(rows):
@@ -1855,13 +1856,13 @@ def rgb256(c):
 
 
 class Previews:
-    """Carga miniaturas en segundo plano; si bajas rápido por la lista, solo hace la última."""
+    """Loads thumbnails in the background; when scrolling fast, only the last one is made."""
 
     def __init__(self):
         self.cache, self.want = {}, None
         self.event = threading.Event()
-        self.mode_file = os.path.join(APP_DIR, "vista")
-        self.letters = read_str(self.mode_file) == "letras"
+        self.mode_file = os.path.join(APP_DIR, "vista")     # name kept from v006
+        self.letters = read_str(self.mode_file) in ("letters", "letras")   # "letras": up to v007
         threading.Thread(target=self._work, daemon=True).start()
 
     def toggle(self):
@@ -1869,7 +1870,7 @@ class Previews:
         try:
             os.makedirs(APP_DIR, exist_ok=True)
             with open(self.mode_file, "w") as f:
-                f.write("letras" if self.letters else "bloques")
+                f.write("letters" if self.letters else "blocks")
         except OSError:
             pass
 
@@ -1888,18 +1889,18 @@ class Previews:
                 self.cache[key] = thumb
 
     def get(self, path):
-        """→ (clave, estado, miniatura); estado: ok, cargando, error, falta"""
+        """→ (key, state, thumbnail); state: ok, loading, error, missing"""
         try:
             key = (path, os.stat(path).st_mtime_ns)
         except OSError:
-            return None, "falta", None
+            return None, "missing", None
         if key in self.cache:
             t = self.cache[key]
             return key, "ok" if t else "error", t
         if self.want != key:
             self.want = key
             self.event.set()
-        return key, "cargando", None
+        return key, "loading", None
 
     @property
     def loading(self):
@@ -1910,18 +1911,18 @@ RAMP = " .:-=+*#%@"
 
 
 def draw_preview(scr, s, path, y, x, cols, rows):
-    """Dibuja la foto dentro de cols×rows celdas. Devuelve las filas ocupadas."""
+    """Draws the picture within cols×rows cells. Returns the rows used."""
     if cols < 6 or rows < 3:
         return 0
     key, state, thumb = s.prev.get(path)
     if state != "ok":
-        text = {"cargando": f"{spinner()} cargando…", "falta": "la imagen ya no existe",
-                "error": "no se puede previsualizar" if can_decode()
-                else "para ver fotos:  sudo pacman -S python-pillow"}[state]
-        put(scr, y, x, text[:cols], C("dim" if state == "cargando" else "yellow"))
+        text = {"loading": f"{spinner()} loading…", "missing": "the image no longer exists",
+                "error": "cannot be previewed" if can_decode()
+                else "to see pictures:  sudo pacman -S python-pillow"}[state]
+        put(scr, y, x, text[:cols], C("dim" if state == "loading" else "yellow"))
         return 1
     w, h, _ = thumb
-    k = min(cols / w, rows * 2 / h)         # una celda es el doble de alta que de ancha
+    k = min(cols / w, rows * 2 / h)         # a cell is twice as tall as it is wide
     pc, pr = max(1, int(w * k)), max(1, int(h * k) // 2)
     letters = s.prev.letters or not HAS256 or G["full"] != "█"
     full = (key, pc, pr, letters)
@@ -1936,13 +1937,13 @@ def draw_preview(scr, s, path, y, x, cols, rows):
             for c, p in enumerate(line):
                 lum = (p[0] * 299 + p[1] * 587 + p[2] * 114) / 255000
                 attr = 0
-                if HAS256:                  # la letra ya da el brillo; el color, más vivo
+                if HAS256:                  # the letter already gives the brightness; make the color more vivid
                     f = (255 / max(1, *p)) ** 0.6
                     attr = color(rgb256([min(255, int(v * f)) for v in p]))
                 put(scr, y + r, x + c, RAMP[min(9, int(lum * 10))], attr)
         return pr
-    # curses solo admite 256 parejas de colores, muy pocas para dos colores por celda.
-    # Él pinta una versión simple y, tras refrescar, paint_overlay la repasa a todo color.
+    # curses only allows 256 color pairs, too few for two colors per cell.
+    # It paints a simple version and, after the refresh, paint_overlay redoes it in full color.
     true = os.environ.get("COLORTERM", "").lower() in ("truecolor", "24bit")
 
     def sgr(c, base):
@@ -1967,7 +1968,7 @@ def paint_overlay(s):
     s.painted = keys
 
 
-# ---------------------------------------------------------------- pestaña Desktop
+# ---------------------------------------------------------------- Desktop tab
 
 def pictures_dir():
     txt = read_str(os.path.join(CONF_HOME, "user-dirs.dirs")) or ""
@@ -1994,7 +1995,7 @@ def list_dir(path, hidden):
             except OSError:
                 continue
     for l in (dirs, files):
-        l.sort(key=lambda d: [int(t) if t.isdigit() else t           # foto2 antes que foto10
+        l.sort(key=lambda d: [int(t) if t.isdigit() else t           # photo2 before photo10
                               for t in re.split(r"([0-9]+)", d["name"].casefold())])
     up = [] if path == "/" else [dict(name="..", path=os.path.dirname(path), dir=True)]
     return up + dirs + files, len(files)
@@ -2005,10 +2006,10 @@ def goto(s, path, select=None):
     try:
         items, n = list_dir(path, pk["hidden"])
     except OSError as e:
-        report(s, f"no se puede abrir {clean(tilde(path))}: {e.strerror}")
+        report(s, f"cannot open {clean(tilde(path))}: {e.strerror}")
         return
     sel = next((i for i, d in enumerate(items) if d["path"] == select and d["name"] != ".."), None)
-    if sel is None:                         # directo a la primera foto, si hay
+    if sel is None:                         # straight to the first picture, if any
         sel = next((i for i, d in enumerate(items) if not d["dir"]), 0)
     pk.update(path=path, items=items, n=n, sel=sel)
     s.picker = pk
@@ -2028,10 +2029,10 @@ def open_picker(s):
 
 
 def monitors(s):
-    """Opciones de ←→: None es «todos». Con un solo monitor no hay nada que elegir."""
+    """Options for ←→: None is "all". With a single monitor there is nothing to choose."""
     names = [o["name"] for o in s.desk.outputs]
     opts = [None] + names if len(names) > 1 else [None]
-    if s.mon not in opts:                   # lo han desconectado
+    if s.mon not in opts:                   # it was unplugged
         s.mon = None
     return opts
 
@@ -2044,20 +2045,20 @@ def draw_desktop(scr, s, h, w):
     d = s.desk
     parts = [(d.name, C("dim"))]
     if d.persistent:
-        parts.append((f"  {G['on']} se mantiene al reiniciar", C("green")))
+        parts.append((f"  {G['on']} kept after reboot", C("green")))
     elif d.loaded and any(i for i, _ in d.conf.values()):
-        parts.append((f"  {G['off']} no lo ha puesto este panel", C("dim")))
-    draw_header(scr, "Fondo de pantalla", parts)
+        parts.append((f"  {G['off']} not set by this panel", C("dim")))
+    draw_header(scr, "Wallpaper", parts)
     if d.other:
-        put(scr, 3, 4, f"{d.other} está en marcha y puede taparlo", C("yellow"))
+        put(scr, 3, 4, f"{d.other} is running and may cover it", C("yellow"))
     if not d.loaded:
-        put(scr, 4, 4, f"{spinner()} leyendo…", C("dim"))
+        put(scr, 4, 4, f"{spinner()} reading…", C("dim"))
         return
     y = 4
     if len(opts) > 1:
         o = next((o for o in d.outputs if o["name"] == s.mon), None)
         info = f" {G['dot']} ".join(t for t in (o["model"], o["res"]) if t) if o else ""
-        draw_sections(scr, ["Todos"] + [clean(n) for n in opts[1:]], opts.index(s.mon), (info, C("dim")))
+        draw_sections(scr, ["All"] + [clean(n) for n in opts[1:]], opts.index(s.mon), (info, C("dim")))
         y = 6
         if s.mon is None and len({d.shown(n) for n in opts[1:]}) > 1:
             draw_tiles(scr, s, opts[1:], y, h, w)
@@ -2065,10 +2066,10 @@ def draw_desktop(scr, s, h, w):
     image, solid = d.shown(s.mon)
     if not image:
         if solid:
-            put(scr, y, 4, f"{G['off']} Sin imagen: color liso {clean(solid)}", C("yellow"))
+            put(scr, y, 4, f"{G['off']} No image: solid color {clean(solid)}", C("yellow"))
         else:
-            put(scr, y, 4, f"{G['off']} No hay ningún fondo puesto", C("yellow") | curses.A_BOLD)
-        put(scr, y + 2, 4, d.problem() or "Pulsa Enter para elegir una foto", C("dim"))
+            put(scr, y, 4, f"{G['off']} No wallpaper set", C("yellow") | curses.A_BOLD)
+        put(scr, y + 2, 4, d.problem() or "Press Enter to choose a picture", C("dim"))
         return
     folder, name = os.path.split(image)
     x = 4 + put(scr, y, 4, clean(name)[:w - 6], C("text") | curses.A_BOLD)
@@ -2077,13 +2078,13 @@ def draw_desktop(scr, s, h, w):
 
 
 def draw_tiles(scr, s, names, y, h, w):
-    """Un monitor al lado de otro, cada uno con su foto."""
+    """Monitors side by side, each with its own picture."""
     cw = (w - 8) // len(names)
     for i, n in enumerate(names):
         x, room = 4 + i * cw, cw - 2
         image, solid = s.desk.shown(n)
         put(scr, y, x, clean(n)[:room], C("accent") | curses.A_BOLD)
-        what = clean(os.path.basename(image)) if image else f"color {clean(solid)}" if solid else "sin fondo"
+        what = clean(os.path.basename(image)) if image else f"color {clean(solid)}" if solid else "no wallpaper"
         put(scr, y + 1, x, what[:room], C("text" if image else "yellow"))
         if image:
             draw_preview(scr, s, image, y + 3, x, room, h - y - 6)
@@ -2093,15 +2094,15 @@ def draw_picker(scr, s, h, w):
     pk = s.picker
     items, sel = pk["items"], pk["sel"]
     where = clean(tilde(pk["path"]))
-    room = w - 26 - (len(s.mon or "todos") + 6 if len(monitors(s)) > 1 else 0)
+    room = w - 26 - (len(s.mon or "all") + 6 if len(monitors(s)) > 1 else 0)
     if len(where) > room:
         where = "…" + where[-(room - 1):]
     cur = s.desk.shown(s.mon)[0]
-    dest = "" if len(monitors(s)) < 2 else f" para {clean(s.mon)}" if s.mon else " para todos"
-    draw_header(scr, "Elegir foto" + dest, [(where, C("text"))])
+    dest = "" if len(monitors(s)) < 2 else f" for {clean(s.mon)}" if s.mon else " for all"
+    draw_header(scr, "Choose picture" + dest, [(where, C("text"))])
     lw = max(22, min(44, w * 2 // 5))
     n = pk["n"]
-    put(scr, 3, 4, f"{n} foto{'' if n == 1 else 's'} aquí" if n else "no hay fotos en esta carpeta", C("dim"))
+    put(scr, 3, 4, f"{n} picture{'' if n == 1 else 's'} here" if n else "no pictures in this folder", C("dim"))
 
     y0, rows = 5, h - 8
     top = max(0, min(sel - rows // 2, len(items) - rows))
@@ -2120,7 +2121,7 @@ def draw_picker(scr, s, h, w):
     it = items[sel]
     px, pw = lw + 2, w - lw - 4
     if it["dir"]:
-        put(scr, y0, px, ("Enter: subir una carpeta" if it["name"] == ".." else "Enter: abrir carpeta")[:pw],
+        put(scr, y0, px, ("Enter: up one folder" if it["name"] == ".." else "Enter: open folder")[:pw],
             C("dim"))
     else:
         used = draw_preview(scr, s, it["path"], y0, px, pw, rows - 2)
@@ -2171,7 +2172,7 @@ def choose_wallpaper(s, it):
         err, note = s.desk.set(it["path"], mon)
         if not err:
             s.last_dir, s.picker = os.path.dirname(it["path"]), None
-            s.note = f"fondo puesto{' en ' + clean(mon) if mon else ''}: {name}" if not note else f"fondo puesto; {note}"
+            s.note = f"wallpaper set{' on ' + clean(mon) if mon else ''}: {name}" if not note else f"wallpaper set; {note}"
         return err
 
     def done():
@@ -2179,10 +2180,10 @@ def choose_wallpaper(s, it):
         if s.note:
             report(s, None, s.note, secs=8)
             s.note = None
-    start_task(s, f"Poniendo {name}…", work, done)
+    start_task(s, f"Setting {name}…", work, done)
 
 
-# ---------------------------------------------------------------- tareas y mensajes
+# ---------------------------------------------------------------- tasks and messages
 
 class State:
     pass
@@ -2208,16 +2209,16 @@ def safe(fn):
 
 
 def start_task(s, text, fn, then=None, ok_text=None):
-    """Lanza una operación lenta (conectar, emparejar…) sin congelar la interfaz."""
+    """Runs a slow operation (connect, pair…) without freezing the interface."""
     if s.busy:
-        report(s, "espera, hay una operación en curso")
+        report(s, "wait, an operation is in progress")
         return
     s.busy = text
 
     def work():
         try:
             err = fn()
-        except Exception as e:          # que un fallo raro no tire el hilo
+        except Exception as e:          # an odd failure must not kill the thread
             err = f"error: {e}"
         if then:
             safe(then)()
@@ -2250,7 +2251,7 @@ def fan_guard(s):
     s.fan_guard = time.time() + 30
     err = write_sysfs([Fan.PATH], "level auto", None)
     f.read()
-    report(s, f"¡{t:.0f} °C! " + ("pon el ventilador en auto" if err else "ventilador devuelto a auto"),
+    report(s, f"{t:.0f} °C! " + ("set the fan to auto" if err else "fan put back on auto"),
            secs=8)
 
 
@@ -2258,7 +2259,7 @@ def fan_guard(s):
 def suspended(scr):
     curses.def_prog_mode()
     curses.endwin()
-    print("\n  Esta acción necesita permisos de root (sudo).\n", flush=True)
+    print("\n  This action needs root permissions (sudo).\n", flush=True)
     try:
         yield
     finally:
@@ -2267,19 +2268,19 @@ def suspended(scr):
         scr.refresh()
 
 
-# ---------------------------------------------------------------- bucle
+# ---------------------------------------------------------------- main loop
 
 def draw(scr, s):
     s.overlay = []
     scr.erase()
     h, w = scr.getmaxyx()
     if w < 46 or h < 16:
-        put(scr, 0, 0, "Ventana pequeña: mín. 46×16")
+        put(scr, 0, 0, "Window too small: min. 46×16")
         scr.refresh()
         paint_overlay(s)
         return
 
-    # título con pestañas
+    # title with tabs
     ta = title_attr()
     put(scr, 0, 0, " " * (w - 1), ta)
     x = 1 + put(scr, 0, 1, G["logo"] + " ", ta)
@@ -2294,7 +2295,7 @@ def draw(scr, s):
 
     (draw_system, draw_bt, draw_wifi, draw_desktop)[s.tab](scr, s, h, w)
 
-    # mensaje / operación en curso
+    # message / operation in progress
     if s.busy:
         put(scr, h - 2, 2, f"{spinner()} {s.busy}", C("cyan") | curses.A_BOLD)
     elif s.msg:
@@ -2302,20 +2303,20 @@ def draw(scr, s):
 
     if s.modal:
         draw_modal(scr, s, h, w)
-        help_bar(scr, h, (("Enter", "conectar"), ("Tab", "mostrar"), ("Esc", "cancelar")))
+        help_bar(scr, h, (("Enter", "connect"), ("Tab", "show"), ("Esc", "cancel")))
     elif s.tab == 0:
-        help_bar(scr, h, (("Tab", "pestaña"), (G["ud"], "elegir"), (G["lr"], "ajustar"),
-                          ("m", "silenciar"), ("q", "salir")))
+        help_bar(scr, h, (("Tab", "tab"), (G["ud"], "select"), (G["lr"], "adjust"),
+                          ("m", "mute"), ("q", "quit")))
     elif s.tab == 3 and s.picker:
-        help_bar(scr, h, ((G["ud"], "elegir"), ("Enter", "poner/abrir"), (G["lr"][0], "subir"),
-                          ("v", "vista"), (".", "ocultos"), ("Esc", "volver")))
+        help_bar(scr, h, ((G["ud"], "select"), ("Enter", "set/open"), (G["lr"][0], "up"),
+                          ("v", "view"), (".", "hidden"), ("Esc", "back")))
     elif s.tab == 3:
         pick = ((G["lr"], "monitor"),) if len(monitors(s)) > 1 else ()
-        help_bar(scr, h, (("Tab", "pestaña"), *pick, ("Enter", "elegir foto"), ("v", "vista"),
-                          ("q", "salir")))
+        help_bar(scr, h, (("Tab", "tab"), *pick, ("Enter", "choose picture"), ("v", "view"),
+                          ("q", "quit")))
     else:
-        help_bar(scr, h, (("Tab", "pestaña"), (G["lr"], "sección"), (G["ud"], "elegir"),
-                          ("Enter", "conectar"), ("p", "on/off"), ("r", "buscar"), ("q", "salir")))
+        help_bar(scr, h, (("Tab", "tab"), (G["lr"], "section"), (G["ud"], "select"),
+                          ("Enter", "connect"), ("p", "on/off"), ("r", "search"), ("q", "quit")))
     scr.refresh()
     paint_overlay(s)
 
@@ -2383,7 +2384,7 @@ def main(scr):
             except curses.error:
                 continue
 
-            s.painted = None                # tras una tecla o un cambio de tamaño, repasar la foto
+            s.painted = None                # after a key press or a resize, redraw the picture
             h, _ = scr.getmaxyx()
             if s.modal:
                 keys_modal(s, ch)
