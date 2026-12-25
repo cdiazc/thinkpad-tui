@@ -6,17 +6,24 @@ Pestañas
   1 Sistema    brillo · volumen · perfil de CPU · ventilador · batería · procesador
   2 Bluetooth  dispositivos memorizados y búsqueda de nuevos   (bluetoothctl)
   3 Wi-Fi      redes guardadas y búsqueda de nuevas            (NetworkManager)
+  4 Desktop    fondo de pantalla en labwc; solo sale con interfaz gráfica  (swaybg)
 
 Dependencias:  brightnessctl  wireplumber  bluez  bluez-utils  networkmanager
+Desktop:       swaybg
 Opcional:      power-profiles-daemon   → perfil de CPU sin sudo
+               python-pillow (o imagemagick, o ffmpeg)   → ver las fotos antes de elegir
+
+El fondo se guarda en ~/.config/thinkpad-tui/fondo.sh, y una línea en el
+autostart de labwc lo vuelve a poner al iniciar sesión.
 
 Ventilador: thinkpad_acpi trae el control apagado. Para activarlo:
     echo "options thinkpad_acpi fan_control=1" | sudo tee /etc/modprobe.d/thinkpad_acpi.conf
 y reinicia. Cambiar el nivel pide sudo. Si la CPU llega a 85 °C con un nivel
 manual bajo, el panel intenta devolver el ventilador a «auto».
 
-Teclas:  Tab / 1 2 3 pestaña   ↑↓ elegir   ←→ ajustar o sección   Enter conectar
+Teclas:  Tab / 1 2 3 4 pestaña   ↑↓ elegir   ←→ ajustar o sección   Enter conectar
          m silenciar   p encender/apagar   r buscar   q salir
+         en Desktop: v cambia la vista previa entre bloques y letras
 Entorno: BTUI_STEP=5 (paso en %)   BTUI_BACKLIGHT=intel_backlight
 """
 
@@ -26,6 +33,7 @@ import glob
 import locale
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -35,7 +43,7 @@ import time
 STEP = int(os.environ.get("BTUI_STEP", "5"))
 BRIGHT_MIN = 1            # nunca a 0 %: en el L490 eso apaga el panel
 FAN_SAFE_TEMP = 85        # °C a partir de los que se fuerza el ventilador a auto
-TABS = ("Sistema", "Bluetooth", "Wi-Fi")
+TABS = ("Sistema", "Bluetooth", "Wi-Fi", "Desktop")
 
 G = dict(full="█", empty="█", empty_nc="░", spark="▁▂▃▄▅▆▇█", sig="▂▄▆█",
          spin="⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏", sel="▶", logo="◆", bolt="↯", dot="·", sep="─",
@@ -799,7 +807,7 @@ def color(fg, bg=None):
     key = (fg, DEFAULT_BG if bg is None else bg)
     if key not in _pairs:
         n = len(_pairs) + 1
-        if n >= curses.COLOR_PAIRS:
+        if n >= min(256, curses.COLOR_PAIRS):
             return 0
         try:
             curses.init_pair(n, *key)
@@ -1414,6 +1422,589 @@ def keys_modal(s, ch):
         m["buf"] += ch
 
 
+# ---------------------------------------------------------------- escritorio
+
+CONF_HOME = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+APP_DIR = os.path.join(CONF_HOME, "thinkpad-tui")
+IMG_EXT = (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".avif", ".jxl")
+OTHER_BG = ("awww-daemon", "swww-daemon", "hyprpaper", "wpaperd", "mpvpaper", "pcmanfm")
+
+
+def has_gui():
+    """¿Hay una sesión gráfica viva a la que podamos cambiarle el fondo?"""
+    if os.environ.get("SSH_CONNECTION") or os.environ.get("TERM") == "linux":
+        return False
+    wl = os.environ.get("WAYLAND_DISPLAY")
+    if wl and os.path.exists(os.path.join(os.environ.get("XDG_RUNTIME_DIR", ""), wl)):
+        return True
+    m = re.match(r"(?:unix)?:(\d+)", os.environ.get("DISPLAY", ""))
+    return bool(m) and os.path.exists(f"/tmp/.X11-unix/X{m.group(1)}")
+
+
+def tilde(path):
+    home = os.path.expanduser("~")
+    return "~" + path[len(home):] if path == home or path.startswith(home + "/") else path
+
+
+def my_procs():
+    """(pid, nombre, argumentos) de los procesos de este usuario."""
+    for d in glob.glob("/proc/[0-9]*"):
+        try:
+            if os.stat(d).st_uid != os.getuid():
+                continue
+            with open(d + "/cmdline", "rb") as f:
+                args = [os.fsdecode(a) for a in f.read().split(b"\0")[:-1]]
+        except OSError:
+            continue
+        if args:
+            yield int(d[6:]), os.path.basename(args[0]), args
+
+
+def arg_value(args, short, long):
+    """Último valor de una opción: -i X, -iX, --image X o --image=X."""
+    val = None
+    for i, a in enumerate(args):
+        if a in (short, long):
+            val = args[i + 1] if i + 1 < len(args) else val
+        elif a.startswith(long + "="):
+            val = a[len(long) + 1:]
+        elif a.startswith(short) and not a.startswith("--"):
+            val = a[2:]
+    return val
+
+
+FONDO_SH = """#!/bin/sh
+# Generado por thinkpad-tui: pone el fondo de pantalla en labwc con swaybg.
+# Se reescribe cada vez que eliges un fondo; no hace falta editarlo.
+img={img}
+log="${{XDG_RUNTIME_DIR:-/tmp}}/thinkpad-tui-swaybg.log"
+[ -f "$img" ] || exit 3
+
+setsid swaybg -m fill -i "$img" >/dev/null 2>"$log" &
+new=$!
+sleep 1
+if ! kill -0 "$new" 2>/dev/null; then exit 4; fi
+if grep -q "Failed to load" "$log"; then kill "$new"; exit 5; fi
+
+# El nuevo ya se ve: fuera los anteriores, que si no se quedan debajo.
+quitar_otros() {{
+    for p in $(pgrep -u "$(id -u)" -x swaybg); do
+        [ "$p" = "$new" ] || kill "$p" 2>/dev/null
+    done
+}}
+quitar_otros
+# Al iniciar sesión, otro swaybg del autostart puede arrancar algo más tarde.
+if [ "$1" = inicio ]; then sleep 3; quitar_otros; fi
+exit 0
+"""
+
+
+class Desktop:
+    SCRIPT = os.path.join(APP_DIR, "fondo.sh")
+    MARK = "# thinkpad-tui: fondo de pantalla"
+
+    def __init__(self):
+        self.present = has_gui()
+        self.labwc = "labwc" in os.environ.get("XDG_CURRENT_DESKTOP", "").lower() \
+            or bool(os.environ.get("LABWC_PID"))
+        self.name = "labwc" if self.labwc else \
+            os.environ.get("XDG_CURRENT_DESKTOP") or "escritorio sin identificar"
+        self.loaded = self.refreshing = False
+        self.image = self.solid = self.other = None
+        self.persistent = False
+
+    # --- qué fondo hay ahora
+
+    def refresh(self):
+        image = solid = other = None
+        newest = -1
+        for pid, name, args in my_procs():
+            if name == "swaybg" and pid > newest:
+                newest = pid
+                image, solid = arg_value(args, "-i", "--image"), arg_value(args, "-c", "--color")
+                if image and not os.path.isabs(image):
+                    try:
+                        image = os.path.join(os.readlink(f"/proc/{pid}/cwd"), image)
+                    except OSError:
+                        pass
+            elif name in OTHER_BG and (name != "pcmanfm" or "--desktop" in args):
+                other = name
+        self.image = image
+        self.solid = solid if not image else None
+        self.other = other
+        self.persistent = self._hooked() and self._script_image() == image and bool(image)
+        self.loaded = True
+
+    def _script_image(self):
+        m = re.search(r"^img=(.*?)^log=", self._read(self.SCRIPT), re.M | re.S)
+        try:
+            return shlex.split(m.group(1))[0] if m else None
+        except (ValueError, IndexError):
+            return None
+
+    # --- autostart de labwc
+
+    @staticmethod
+    def _read(path):
+        try:
+            with open(path, errors="surrogateescape") as f:
+                return f.read()
+        except OSError:
+            return ""
+
+    def _labwc_args(self):
+        pid = os.environ.get("LABWC_PID", "")
+        for p, name, args in my_procs():
+            if name == "labwc" and pid in ("", str(p)):
+                return args
+        return []
+
+    def autostart(self):
+        base = arg_value(self._labwc_args(), "-C", "--config-dir")
+        return os.path.join(base or os.path.join(CONF_HOME, "labwc"), "autostart")
+
+    def _hooked(self):
+        return any(self.SCRIPT in l and not l.lstrip().startswith("#")
+                   for l in self._read(self.autostart()).splitlines())
+
+    def _hook(self):
+        """Añade una sola línea al autostart, sin tocar lo que ya tenga.
+        Va al principio: si algo del final se queda en primer plano, la nuestra ya corrió."""
+        if self._hooked():
+            return None
+        path = self.autostart()
+        q = shlex.quote(self.SCRIPT)
+        block = f"{self.MARK}\n[ -x {q} ] && {q} inicio &\n"
+        existed = os.path.exists(path)
+        old = self._read(path)
+        if existed:
+            shutil.copy2(path, path + ".antes-de-thinkpad-tui")
+        else:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            # labwc solo lee el primer autostart: si hay uno del sistema, que siga corriendo.
+            args = self._labwc_args()
+            if not arg_value(args, "-C", "--config-dir") and not {"-m", "--merge-config"} & set(args):
+                for d in (os.environ.get("XDG_CONFIG_DIRS") or "/etc/xdg").split(":"):
+                    sysfile = os.path.join(d, "labwc", "autostart")
+                    if os.path.exists(sysfile):
+                        old = f"\n. {shlex.quote(sysfile)}\n"
+                        break
+        if old.startswith("#!"):
+            first, _, rest = old.partition("\n")
+            new = first + "\n" + block + rest
+        else:
+            new = block + old
+        with open(path, "w", errors="surrogateescape") as f:   # respeta enlaces de dotfiles
+            f.write(new)
+        return path
+
+    # --- poner el fondo
+
+    def _write_script(self, text):
+        os.makedirs(APP_DIR, exist_ok=True)
+        tmp = self.SCRIPT + ".tmp"
+        with open(tmp, "w", errors="surrogateescape") as f:
+            f.write(text)
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, self.SCRIPT)
+
+    def problem(self):
+        if not self.labwc:
+            return f"de momento solo sé poner el fondo en labwc (esto es {self.name})"
+        if not shutil.which("swaybg"):
+            return "falta swaybg:  sudo pacman -S swaybg"
+        return None
+
+    def set(self, image):
+        """Devuelve (error, aviso)."""
+        err = self.problem()
+        if err:
+            return err, None
+        before = self._read(self.SCRIPT)
+        self._write_script(FONDO_SH.format(img=shlex.quote(image)))
+        p = run("sh", self.SCRIPT, timeout=15)
+        if not ok(p):
+            if before:
+                self._write_script(before)
+            else:
+                os.unlink(self.SCRIPT)
+            code = p.returncode if p else None
+            if code == 5:
+                hint = ": puede faltar webp-pixbuf-loader" if image.lower().endswith(".webp") else ""
+                return f"swaybg no sabe abrir esta imagen{hint}", None
+            return {3: "la imagen ya no existe", 4: "swaybg no ha podido arrancar"}.get(
+                code, "no se pudo poner el fondo"), None
+        try:
+            added = self._hook()
+        except OSError as e:
+            return f"fondo puesto, pero no se guardará: {tilde(self.autostart())}: {e.strerror}", None
+        return None, f"añadida una línea a {tilde(added)}" if added else None
+
+
+# ---------------------------------------------------------------- vista previa
+
+def decode_image(path, size=240):
+    """Miniatura (ancho, alto, bytes RGB), con lo que haya instalado; None si no se puede."""
+    try:
+        from PIL import Image, ImageOps
+        with Image.open(path) as im:
+            im.draft("RGB", (size * 2, size * 2))
+            im = ImageOps.exif_transpose(im)
+            im.thumbnail((size, size))
+            im = im.convert("RGBA")
+            flat = Image.new("RGBA", im.size, (0, 0, 0, 255))
+            flat.alpha_composite(im)
+            return (*flat.size, flat.convert("RGB").tobytes())
+    except Exception:                   # sin Pillow, o formato que no conoce
+        pass
+    magick = shutil.which("magick") or shutil.which("convert")
+    cmds = []
+    if magick:
+        cmds.append([magick, "-[0]", "-auto-orient", "-thumbnail", f"{size}x{size}",
+                     "-background", "black", "-flatten", "-depth", "8", "ppm:-"])
+    if shutil.which("ffmpeg"):
+        cmds.append(["ffmpeg", "-v", "error", "-i", "pipe:0", "-frames:v", "1", "-vf",
+                     f"scale={size}:{size}:force_original_aspect_ratio=decrease",
+                     "-f", "image2pipe", "-c:v", "ppm", "pipe:1"])
+    for cmd in cmds:
+        try:
+            with open(path, "rb") as f:     # por stdin: ningún nombre raro se interpreta
+                p = subprocess.run(cmd, stdin=f, stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, timeout=20)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        m = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", p.stdout)
+        if m:
+            w, h = int(m.group(1)), int(m.group(2))
+            data = p.stdout[m.end():]
+            if w and h and len(data) >= w * h * 3:
+                return w, h, data
+    return None
+
+
+def can_decode():
+    try:
+        import PIL.Image  # noqa: F401
+        return True
+    except ImportError:
+        return any(map(shutil.which, ("magick", "convert", "ffmpeg")))
+
+
+def resample(thumb, cols, rows):
+    """Reduce la miniatura a cols×rows píxeles promediando cada zona."""
+    w, h, d = thumb
+    out = []
+    for r in range(rows):
+        y0 = r * h // rows
+        y1 = max(y0 + 1, (r + 1) * h // rows)
+        line = []
+        for c in range(cols):
+            x0 = c * w // cols
+            x1 = max(x0 + 1, (c + 1) * w // cols)
+            px = b"".join(d[(y * w + x0) * 3:(y * w + x1) * 3] for y in range(y0, y1))
+            n = len(px) // 3
+            line.append((sum(px[0::3]) // n, sum(px[1::3]) // n, sum(px[2::3]) // n))
+        out.append(line)
+    return out
+
+
+def rgb256(c):
+    r, g, b = c
+    if max(c) - min(c) < 12:
+        v = (r + g + b) // 3
+        if 8 <= v <= 242:
+            return 232 + min(23, (v - 3) // 10)
+    q = [0 if v < 48 else 1 if v < 115 else (v - 35) // 40 for v in c]
+    return 16 + 36 * q[0] + 6 * q[1] + q[2]
+
+
+class Previews:
+    """Carga miniaturas en segundo plano; si bajas rápido por la lista, solo hace la última."""
+
+    def __init__(self):
+        self.cache, self.want = {}, None
+        self.event = threading.Event()
+        self.mode_file = os.path.join(APP_DIR, "vista")
+        self.letters = read_str(self.mode_file) == "letras"
+        threading.Thread(target=self._work, daemon=True).start()
+
+    def toggle(self):
+        self.letters = not self.letters
+        try:
+            os.makedirs(APP_DIR, exist_ok=True)
+            with open(self.mode_file, "w") as f:
+                f.write("letras" if self.letters else "bloques")
+        except OSError:
+            pass
+
+    def _work(self):
+        while True:
+            self.event.wait()
+            self.event.clear()
+            key = self.want
+            if key and key not in self.cache:
+                try:
+                    thumb = decode_image(key[0])
+                except Exception:
+                    thumb = None
+                if len(self.cache) > 60:
+                    self.cache.pop(next(iter(self.cache)))
+                self.cache[key] = thumb
+
+    def get(self, path):
+        """→ (clave, estado, miniatura); estado: ok, cargando, error, falta"""
+        try:
+            key = (path, os.stat(path).st_mtime_ns)
+        except OSError:
+            return None, "falta", None
+        if key in self.cache:
+            t = self.cache[key]
+            return key, "ok" if t else "error", t
+        if self.want != key:
+            self.want = key
+            self.event.set()
+        return key, "cargando", None
+
+    @property
+    def loading(self):
+        return self.want is not None and self.want not in self.cache
+
+
+RAMP = " .:-=+*#%@"
+
+
+def draw_preview(scr, s, path, y, x, cols, rows):
+    """Dibuja la foto dentro de cols×rows celdas. Devuelve las filas ocupadas."""
+    if cols < 6 or rows < 3:
+        return 0
+    key, state, thumb = s.prev.get(path)
+    if state != "ok":
+        text = {"cargando": f"{spinner()} cargando…", "falta": "la imagen ya no existe",
+                "error": "no se puede previsualizar" if can_decode()
+                else "para ver fotos:  sudo pacman -S python-pillow"}[state]
+        put(scr, y, x, text[:cols], C("dim" if state == "cargando" else "yellow"))
+        return 1
+    w, h, _ = thumb
+    k = min(cols / w, rows * 2 / h)         # una celda es el doble de alta que de ancha
+    pc, pr = max(1, int(w * k)), max(1, int(h * k) // 2)
+    letters = s.prev.letters or not HAS256 or G["full"] != "█"
+    full = (key, pc, pr, letters)
+    if s.pix_key != full:
+        s.pix_key, s.pix = full, resample(thumb, pc, pr if letters else pr * 2)
+    x += (cols - pc) // 2
+    if letters:
+        for r, line in enumerate(s.pix):
+            for c, p in enumerate(line):
+                lum = (p[0] * 299 + p[1] * 587 + p[2] * 114) / 255000
+                attr = 0
+                if HAS256:                  # la letra ya da el brillo; el color, más vivo
+                    f = (255 / max(1, *p)) ** 0.6
+                    attr = color(rgb256([min(255, int(v * f)) for v in p]))
+                put(scr, y + r, x + c, RAMP[min(9, int(lum * 10))], attr)
+        return pr
+    # curses solo admite 256 parejas de colores, muy pocas para dos colores por celda.
+    # Él pinta una versión simple y, tras refrescar, paint_overlay la repasa a todo color.
+    true = os.environ.get("COLORTERM", "").lower() in ("truecolor", "24bit")
+
+    def sgr(c, base):
+        return f"{base};2;{c[0]};{c[1]};{c[2]}" if true else f"{base};5;{rgb256(c)}"
+    out = []
+    for r in range(pr):
+        out.append(f"\x1b[{y + r + 1};{x + 1}H")
+        for c in range(pc):
+            a, b = s.pix[2 * r][c], s.pix[2 * r + 1][c]
+            put(scr, y + r, x + c, "▀", color(rgb256(a)))
+            out.append(f"\x1b[{sgr(a, 38)};{sgr(b, 48)}m▀")
+    s.overlay = ((full, y, x), "".join(out))
+    return pr
+
+
+def paint_overlay(s):
+    if s.overlay is None:
+        s.painted = None
+    elif s.painted != s.overlay[0]:
+        data = ("\x1b7" + s.overlay[1] + "\x1b[0m\x1b8").encode()
+        while data:
+            data = data[os.write(1, data):]
+        s.painted = s.overlay[0]
+
+
+# ---------------------------------------------------------------- pestaña Desktop
+
+def pictures_dir():
+    txt = read_str(os.path.join(CONF_HOME, "user-dirs.dirs")) or ""
+    m = re.search(r'^XDG_PICTURES_DIR="(.+)"', txt, re.M)
+    home = os.path.expanduser("~")
+    for d in ([m.group(1).replace("$HOME", home)] if m else []) + \
+            [os.path.join(home, n) for n in ("Imágenes", "Pictures")]:
+        if os.path.isdir(d):
+            return d
+    return home
+
+
+def list_dir(path, hidden):
+    dirs, files = [], []
+    with os.scandir(path) as it:
+        for e in it:
+            if e.name.startswith(".") and not hidden:
+                continue
+            try:
+                if e.is_dir():
+                    dirs.append(dict(name=e.name, path=e.path, dir=True))
+                elif e.name.lower().endswith(IMG_EXT):
+                    files.append(dict(name=e.name, path=e.path, dir=False, size=e.stat().st_size))
+            except OSError:
+                continue
+    for l in (dirs, files):
+        l.sort(key=lambda d: [int(t) if t.isdigit() else t           # foto2 antes que foto10
+                              for t in re.split(r"([0-9]+)", d["name"].casefold())])
+    up = [] if path == "/" else [dict(name="..", path=os.path.dirname(path), dir=True)]
+    return up + dirs + files, len(files)
+
+
+def goto(s, path, select=None):
+    pk = s.picker or dict(hidden=False)
+    try:
+        items, n = list_dir(path, pk["hidden"])
+    except OSError as e:
+        report(s, f"no se puede abrir {clean(tilde(path))}: {e.strerror}")
+        return
+    sel = next((i for i, d in enumerate(items) if d["path"] == select and d["name"] != ".."), None)
+    if sel is None:                         # directo a la primera foto, si hay
+        sel = next((i for i, d in enumerate(items) if not d["dir"]), 0)
+    pk.update(path=path, items=items, n=n, sel=sel)
+    s.picker = pk
+
+
+def open_picker(s):
+    err = s.desk.problem()
+    if err:
+        report(s, err, secs=8)
+        return
+    s.picker = None
+    cur = s.desk.image
+    if cur and os.path.isfile(cur):
+        goto(s, os.path.dirname(cur), cur)
+    if not s.picker:
+        goto(s, s.last_dir if s.last_dir and os.path.isdir(s.last_dir) else pictures_dir())
+
+
+def draw_desktop(scr, s, h, w):
+    if s.picker:
+        draw_picker(scr, s, h, w)
+        return
+    d = s.desk
+    parts = [(d.name, C("dim"))]
+    if d.other:
+        parts.append((f"  {G['dot']} {d.other} está en marcha y puede taparlo", C("yellow")))
+    draw_header(scr, "Fondo de pantalla", parts)
+    if not d.loaded:
+        put(scr, 4, 4, f"{spinner()} leyendo…", C("dim"))
+        return
+    if not d.image:
+        if d.solid:
+            put(scr, 4, 4, f"{G['off']} Sin imagen: color liso {clean(d.solid)}", C("yellow"))
+        else:
+            put(scr, 4, 4, f"{G['off']} No hay ningún fondo puesto", C("yellow") | curses.A_BOLD)
+        put(scr, 6, 4, d.problem() or "Pulsa Enter para elegir una foto", C("dim"))
+        return
+    folder, name = os.path.split(d.image)
+    put(scr, 3, 4, clean(name)[:w - 6], C("text") | curses.A_BOLD)
+    x = 4 + put(scr, 4, 4, clean(tilde(folder))[:max(8, w - 40)], C("dim"))
+    if d.persistent:
+        put(scr, 4, x + 2, f"{G['on']} se mantiene al reiniciar", C("green"))
+    else:
+        put(scr, 4, x + 2, f"{G['off']} no lo ha puesto este panel", C("dim"))
+    draw_preview(scr, s, d.image, 6, 4, w - 8, h - 9)
+
+
+def draw_picker(scr, s, h, w):
+    pk = s.picker
+    items, sel = pk["items"], pk["sel"]
+    where = clean(tilde(pk["path"]))
+    room = w - 26
+    if len(where) > room:
+        where = "…" + where[-(room - 1):]
+    draw_header(scr, "Elegir foto", [(where, C("text"))])
+    lw = max(22, min(44, w * 2 // 5))
+    n = pk["n"]
+    put(scr, 3, 4, f"{n} foto{'' if n == 1 else 's'} aquí" if n else "no hay fotos en esta carpeta", C("dim"))
+
+    y0, rows = 5, h - 8
+    top = max(0, min(sel - rows // 2, len(items) - rows))
+    for i, it in enumerate(items[top:top + rows], top):
+        y, on = y0 + i - top, i == sel
+        put(scr, y, 2, G["sel"] if on else " ", C("accent") | curses.A_BOLD)
+        name = clean(it["name"]) + ("/" if it["dir"] else "")
+        if len(name) > lw - 5:
+            name = name[:lw - 6] + "…"
+        attr = C("accent") | curses.A_BOLD if on else C("cyan" if it["dir"] else "text")
+        if it["path"] == s.desk.image:
+            put(scr, y, 3, G["on"], C("green"))
+        put(scr, y, 5, name, attr)
+    if not items:
+        return
+    it = items[sel]
+    px, pw = lw + 2, w - lw - 4
+    if it["dir"]:
+        put(scr, y0, px, ("Enter: subir una carpeta" if it["name"] == ".." else "Enter: abrir carpeta")[:pw],
+            C("dim"))
+    else:
+        used = draw_preview(scr, s, it["path"], y0, px, pw, rows - 2)
+        put(scr, y0 + used + 1, px, f"{it['size'] / 1e6:.1f} MB"[:pw], C("dim"))
+
+
+def keys_desktop(scr, s, ch, h):
+    enter = ch in ("\n", "\r", curses.KEY_ENTER)
+    if ch == "v":
+        s.prev.toggle()
+        return
+    pk = s.picker
+    if not pk:
+        if enter:
+            open_picker(s)
+        elif ch == "r":
+            s.t_net = 0
+        return
+    items, page = pk["items"], max(1, h - 9)
+    it = items[pk["sel"]] if items else None
+    moves = {curses.KEY_UP: -1, "k": -1, curses.KEY_DOWN: 1, "j": 1, curses.KEY_PPAGE: -page,
+             curses.KEY_NPAGE: page, curses.KEY_HOME: -len(items), curses.KEY_END: len(items)}
+    if ch in moves:
+        pk["sel"] = max(0, min(len(items) - 1, pk["sel"] + moves[ch]))
+    elif ch == "\x1b":
+        s.picker = None
+    elif ch in (curses.KEY_LEFT, "h", curses.KEY_BACKSPACE, "\x7f", "\b"):
+        if pk["path"] != "/":
+            goto(s, os.path.dirname(pk["path"]), pk["path"])
+    elif ch == ".":
+        pk["hidden"] = not pk["hidden"]
+        goto(s, pk["path"], it and it["path"])
+    elif it and it["dir"]:
+        if enter or ch in (curses.KEY_RIGHT, "l"):
+            goto(s, it["path"], pk["path"])
+    elif it and enter:
+        choose_wallpaper(s, it)
+
+
+def choose_wallpaper(s, it):
+    name = clean(it["name"])
+
+    def work():
+        err, note = s.desk.set(it["path"])
+        if not err:
+            s.last_dir, s.picker = os.path.dirname(it["path"]), None
+            s.note = f"fondo puesto: {name}" if not note else f"fondo puesto; {note}"
+        return err
+
+    def done():
+        s.desk.refresh()
+        if s.note:
+            report(s, None, s.note, secs=8)
+            s.note = None
+    start_task(s, f"Poniendo {name}…", work, done)
+
+
 # ---------------------------------------------------------------- tareas y mensajes
 
 class State:
@@ -1502,26 +2093,29 @@ def suspended(scr):
 # ---------------------------------------------------------------- bucle
 
 def draw(scr, s):
+    s.overlay = None
     scr.erase()
     h, w = scr.getmaxyx()
     if w < 46 or h < 16:
         put(scr, 0, 0, "Ventana pequeña: mín. 46×16")
         scr.refresh()
+        paint_overlay(s)
         return
 
     # título con pestañas
     ta = title_attr()
     put(scr, 0, 0, " " * (w - 1), ta)
     x = 1 + put(scr, 0, 1, G["logo"] + " ", ta)
-    for i, name in enumerate(TABS):
-        x += put(scr, 0, x, f" {i + 1} {name} ", title_attr(i == s.tab)) + 1
+    for i, name in enumerate(TABS[:s.ntabs]):
+        lab = f" {i + 1} {name} " if w >= 54 or i == s.tab else f" {i + 1} "
+        x += put(scr, 0, x, lab, title_attr(i == s.tab)) + 1
     right = time.strftime("%H:%M")
     if s.bat:
         right = f"{s.bat['pct']}%{' ' + G['bolt'] if s.bat['ac'] else ''}   {right}"
     if x + len(right) + 3 < w:
         put(scr, 0, w - 2 - len(right), right, ta)
 
-    (draw_system, draw_bt, draw_wifi)[s.tab](scr, s, h, w)
+    (draw_system, draw_bt, draw_wifi, draw_desktop)[s.tab](scr, s, h, w)
 
     # mensaje / operación en curso
     if s.busy:
@@ -1535,10 +2129,17 @@ def draw(scr, s):
     elif s.tab == 0:
         help_bar(scr, h, (("Tab", "pestaña"), (G["ud"], "elegir"), (G["lr"], "ajustar"),
                           ("m", "silenciar"), ("q", "salir")))
+    elif s.tab == 3 and s.picker:
+        help_bar(scr, h, ((G["ud"], "elegir"), ("Enter", "poner/abrir"), (G["lr"][0], "subir"),
+                          ("v", "vista"), (".", "ocultos"), ("Esc", "volver")))
+    elif s.tab == 3:
+        help_bar(scr, h, (("Tab", "pestaña"), ("Enter", "elegir foto"), ("v", "vista"),
+                          ("q", "salir")))
     else:
         help_bar(scr, h, (("Tab", "pestaña"), (G["lr"], "sección"), (G["ud"], "elegir"),
                           ("Enter", "conectar"), ("p", "on/off"), ("r", "buscar"), ("q", "salir")))
     scr.refresh()
+    paint_overlay(s)
 
 
 def refresh_system(s):
@@ -1562,6 +2163,11 @@ def main(scr):
     s.cpu, s.fan, s.bt, s.wifi = CpuInfo(), Fan(), Bluetooth(), Wifi()
     s.tab = s.sel = 0
     s.view = {t: dict(section=0, idx=[0, 0], key=[None, None]) for t in (1, 2)}
+    s.desk = Desktop()
+    s.ntabs = 4 if s.desk.present else 3
+    s.prev = Previews() if s.desk.present else None
+    s.picker = s.last_dir = s.note = None
+    s.overlay = s.painted = s.pix_key = s.pix = None
     s.modal = s.busy = None
     s.msg, s.msg_ok, s.msg_until = "", False, 0.0
     s.fan_guard = 0.0
@@ -1584,37 +2190,41 @@ def main(scr):
                     s.prof.read()
                 t_slow = now + 5
             if s.tab and now >= s.t_net:
-                start_refresh(s.bt if s.tab == 1 else s.wifi)
+                start_refresh((s.bt, s.wifi, s.desk)[s.tab - 1])
                 s.t_net = now + (1 if s.tab == 1 and s.bt.scanning else 2)
             if s.msg and now > s.msg_until:
                 s.msg = ""
 
             draw(scr, s)
             animating = s.busy or s.bt.scanning or s.wifi.scanning or \
-                (s.tab == 1 and s.bt.powered is None) or (s.tab == 2 and s.wifi.enabled is None)
+                (s.tab == 1 and s.bt.powered is None) or (s.tab == 2 and s.wifi.enabled is None) or \
+                (s.tab == 3 and (s.prev.loading or not s.desk.loaded))
             scr.timeout(100 if animating else 500)
             try:
                 ch = scr.get_wch()
             except curses.error:
                 continue
 
+            s.painted = None                # tras una tecla o un cambio de tamaño, repasar la foto
             h, _ = scr.getmaxyx()
             if s.modal:
                 keys_modal(s, ch)
             elif ch in ("q", "Q"):
                 break
-            elif ch in ("\t", curses.KEY_BTAB, "1", "2", "3"):
+            elif ch in ("\t", curses.KEY_BTAB, *"1234"[:s.ntabs]):
                 if ch == "\t":
-                    s.tab = (s.tab + 1) % 3
+                    s.tab = (s.tab + 1) % s.ntabs
                 elif ch == curses.KEY_BTAB:
-                    s.tab = (s.tab - 1) % 3
+                    s.tab = (s.tab - 1) % s.ntabs
                 else:
                     s.tab = int(ch) - 1
                 s.t_net = 0
-                if s.tab:
+                if s.tab in (1, 2):
                     enter_section(s, s.tab)
             elif s.tab == 0:
                 keys_system(scr, s, ch, h)
+            elif s.tab == 3:
+                keys_desktop(scr, s, ch, h)
             else:
                 keys_net(scr, s, ch, h)
     finally:
