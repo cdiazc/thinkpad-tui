@@ -3,19 +3,23 @@
 thinkpad-tui — terminal panel for the ThinkPad L490 running Arch Linux.
 
 Tabs
-  1 System     brightness · volume · CPU profile · fan · battery · processor
+  1 System     brightness · volume · CPU profile · fan · battery · busiest programs · processor
   2 Bluetooth  paired devices and search for new ones   (bluetoothctl)
   3 Wi-Fi      saved networks and search for new ones   (NetworkManager)
   4 Desktop    wallpaper in labwc; only shown in a graphical session  (swaybg)
+The line under the tabs says which programs are using the microphone or the camera,
+and the battery of the connected Bluetooth devices.
 
 Dependencies:  brightnessctl  wireplumber  bluez  bluez-utils  networkmanager
 Desktop:       swaybg
 Optional:      power-profiles-daemon   → CPU profile without sudo
+               qrencode                → share a Wi-Fi network as a QR code
                python-pillow (or imagemagick, or ffmpeg)   → preview pictures before choosing
 
 The wallpaper is saved in ~/.config/thinkpad-tui/fondo.sh, and a line in labwc's
 autostart sets it again at login. With several monitors, ←→ chooses whether the
-picture is for all of them or just one.
+picture is for all of them or just one. It can also be a folder: then fondo.sh stays
+in the background and shows a different picture from it each day, panel open or not.
 
 Fan: thinkpad_acpi ships with fan control disabled. To enable it:
     echo "options thinkpad_acpi fan_control=1" | sudo tee /etc/modprobe.d/thinkpad_acpi.conf
@@ -24,6 +28,8 @@ manual level, the panel tries to put the fan back on "auto".
 
 Keys:  Tab / 1 2 3 4 tab   ↑↓ select   ←→ adjust or section   Enter connect
        m mute   p on/off   r search   q quit
+       in Wi-Fi: s shares a saved network as a QR code
+       in Desktop, choosing a picture: d uses the whole folder, one picture a day
        in Desktop: v switches the preview between blocks and letters
 Environment: BTUI_STEP=5 (step in %)   BTUI_BACKLIGHT=intel_backlight
 """
@@ -347,6 +353,200 @@ class CpuInfo:
         self.fan = read_int(self.fan_path) if self.fan_path else None
 
 
+# ---------------------------------------------------------------- busiest programs
+
+INTERPRETER = re.compile(r"(python|perl|ruby|node|nodejs|electron|sh|bash|dash|zsh|fish)[\d.]*$")
+SCRIPT_EXT = re.compile(r"\.(py|js|mjs|cjs|sh|pl|rb|asar)$")
+VAGUE_NAMES = ("", ".", "app", "bin", "cli", "dist", "index", "main", "__main__", "resources")
+
+
+def script_name(args):
+    """Program an interpreter is running: 'python3 /opt/foo/main.py' → 'foo'."""
+    for a in args[1:]:
+        if a in ("-c", "-e"):               # code given on the command line: no file
+            return None
+        if a.startswith("-"):
+            continue
+        parts = a.split("/")
+        while parts:
+            name = SCRIPT_EXT.sub("", parts.pop())
+            if name not in VAGUE_NAMES:
+                return name
+        return None
+    return None
+
+
+class TopApps:
+    """Programs using the most CPU, adding up all the processes of each one.
+
+    It is only a hint about battery use: the screen, the GPU and the radios are not
+    counted, and neither are processes that start and end between two samples.
+    """
+    COUNT = 3
+    EVERY = 3                 # seconds between samples
+    STALE = 10                # after a longer gap (another tab, suspend) start over
+
+    def __init__(self):
+        self.top = None       # [(name, % of the whole processor)], None while measuring
+        self.due = 0.0
+        self._at, self._prev = None, {}
+        self._capacity = os.sysconf("SC_CLK_TCK") * (os.cpu_count() or 1)   # ticks per second
+
+    @staticmethod
+    def _scan():
+        """{pid: (start time, parent, is kernel thread, CPU ticks, short name)}"""
+        procs = {}
+        for pid in filter(str.isdigit, os.listdir("/proc")):
+            try:
+                with open(f"/proc/{pid}/stat", errors="replace") as f:
+                    head, _, tail = f.read().rpartition(")")
+            except OSError:                 # it has just ended
+                continue
+            v = tail.split()
+            procs[int(pid)] = (v[19], int(v[1]), bool(int(v[6]) & 0x200000),
+                               int(v[11]) + int(v[12]), head.partition("(")[2])
+        return procs
+
+    @classmethod
+    def _name(cls, pid, procs):
+        _, parent, kernel, _, comm = procs[pid]
+        if kernel:
+            return "kernel"
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                args = os.fsdecode(f.read()).split("\0")[:-1]
+        except OSError:
+            args = []
+        try:
+            exe = os.path.basename(os.readlink(f"/proc/{pid}/exe")).removesuffix(" (deleted)")
+        except OSError:                     # another user's process; comm is cut at 15 letters
+            exe = os.path.basename(args[0]) if args else ""
+            if not exe.startswith(comm):
+                exe = comm
+        if INTERPRETER.match(exe):
+            if parent in procs and any("--type=" in a for a in args):
+                return cls._name(parent, procs)      # Electron helper: the app is its parent
+            return script_name(args) or exe
+        return exe
+
+    def read(self):
+        now = time.monotonic()
+        if now < self.due:
+            return
+        procs = self._scan()
+        elapsed = now - self._at if self._at is not None else None
+        if elapsed is None or elapsed > self.STALE:
+            self.top, self.due = None, now + 1
+        else:
+            used = {}
+            for pid, (start, _, _, ticks, _) in procs.items():
+                delta = ticks - self._prev.get((pid, start), 0)
+                if delta > 0:
+                    name = clean(self._name(pid, procs))
+                    used[name] = used.get(name, 0) + delta
+            pcts = [(n, 100 * d / (elapsed * self._capacity)) for n, d in used.items()]
+            pcts = [(n, p) for n, p in pcts if p >= 0.05]        # the rest would show as 0.0 %
+            self.top = sorted(pcts, key=lambda a: (-a[1], a[0]))[:self.COUNT]
+            self.due = now + self.EVERY
+        self._at = now
+        self._prev = {(pid, p[0]): p[3] for pid, p in procs.items()}
+
+
+# ---------------------------------------------------------------- microphone and camera
+
+class InUse:
+    """Programs that are using the microphone or the camera right now."""
+    EVERY = 3                 # seconds between checks
+    SERVERS = {"pipewire", "wireplumber", "pulseaudio"}      # they open the devices for others
+
+    def __init__(self):
+        self.mic, self.cam = [], []
+        self.refreshing = False
+
+    def refresh(self):
+        mic, cam = self._pipewire()
+        direct_mic, direct_cam = self._alsa_pids(), self._video_pids()
+        if direct_mic or direct_cam:
+            procs = TopApps._scan()
+            for pids, names in ((direct_mic, mic), (direct_cam, cam)):
+                names += [TopApps._name(p, procs) for p in pids if p in procs]
+        self.mic, self.cam = self._unique(mic), self._unique(cam)
+
+    @classmethod
+    def _unique(cls, names):
+        found = {}
+        for n in names:
+            if n not in cls.SERVERS:
+                found.setdefault(n.casefold(), clean(n))
+        return sorted(found.values(), key=str.casefold)
+
+    @staticmethod
+    def _pipewire():
+        """Follows the live links from a microphone or camera to the program at the other end.
+        Links from a speaker (recording what is playing) or a shared screen do not count."""
+        p = run("pw-dump", timeout=4)
+        try:
+            objs = json.loads(p.stdout) if ok(p) else []
+        except ValueError:
+            objs = []
+        nodes, links = {}, set()
+        for o in objs:
+            info = o.get("info") or {}
+            if o.get("type") == "PipeWire:Interface:Node":
+                nodes[o["id"]] = (info.get("state"), info.get("props") or {})
+            elif o.get("type") == "PipeWire:Interface:Link":
+                links.add((info.get("output-node-id"), info.get("input-node-id")))
+        mic, cam = [], []
+        for src, dst in links:
+            if src not in nodes or dst not in nodes or nodes[dst][0] != "running":
+                continue
+            a, b = nodes[src][1], nodes[dst][1]
+            if b.get("stream.monitor"):             # level meters, as in pavucontrol
+                continue
+            cls = a.get("media.class", "")
+            if cls.startswith("Audio/Source"):
+                names = mic
+            elif cls.startswith("Video/Source") and a.get("device.api") in ("v4l2", "libcamera"):
+                names = cam
+            else:
+                continue
+            name = str(b.get("application.name") or b.get("application.process.binary")
+                       or b.get("node.name") or "unknown program")
+            m = re.fullmatch(r"PipeWire ALSA \[(.+)\]", name)
+            names.append(m.group(1) if m else name.removesuffix(" input"))    # "Chromium input"
+        return mic, cam
+
+    @staticmethod
+    def _alsa_pids():
+        """Programs recording straight from the sound card, without PipeWire."""
+        pids = set()
+        for f in glob.glob("/proc/asound/card*/pcm*c/sub*/status"):
+            txt = read_str(f) or ""
+            m = re.search(r"^owner_pid\s*:\s*(\d+)", txt, re.M)
+            if m and "RUNNING" in txt:
+                # the kernel gives the thread; the program is its thread group
+                g = re.search(r"^Tgid:\s*(\d+)", read_str(f"/proc/{m.group(1)}/status") or "", re.M)
+                pids.add(int(g.group(1) if g else m.group(1)))
+        return pids
+
+    @staticmethod
+    def _video_pids():
+        """Programs with a camera open. Only this user's can be seen."""
+        # Going through every open file is slow; the kernel counts how many hold the driver.
+        # A camera whose driver does not say is taken as possibly open.
+        if not any(read_int(f"/sys/class/video4linux/{os.path.basename(d)}/device/driver/module/refcnt") != 0
+                   for d in glob.glob("/dev/video*")):
+            return set()
+        pids = set()
+        for fd in glob.iglob("/proc/[0-9]*/fd/*"):
+            try:
+                if os.readlink(fd).startswith("/dev/video"):
+                    pids.add(int(fd.split("/")[2]))
+            except OSError:
+                continue
+        return pids
+
+
 # ---------------------------------------------------------------- root writes
 
 def write_sysfs(files, value, suspend):
@@ -580,7 +780,7 @@ class Bluetooth:
                 icon = re.search(r"Icon:\s*(\S+)", txt)
                 bat = re.search(r"Battery Percentage:.*\((\d+)\)", txt)
                 info = dict(kind=BT_KINDS.get(icon.group(1), "") if icon else "",
-                            battery=int(bat.group(1)) if bat else None)
+                            battery=int(bat.group(1)) if bat else self._kernel_battery(mac))
                 self._info[mac] = info
             items.append(dict(mac=mac, name=name or mac, connected=mac in connected,
                               kind=info["kind"],
@@ -598,6 +798,22 @@ class Bluetooth:
             found.append(dict(mac=mac, name=name))
         found.sort(key=lambda d: d["name"].lower())
         self.paired, self.found, self.hidden = items, found, hidden
+
+    @staticmethod
+    def _kernel_battery(mac):
+        """Some mice and keyboards report it to the kernel and not to BlueZ."""
+        for d in glob.glob(f"/sys/class/power_supply/*{mac.lower()}*"):
+            pct = read_int(d + "/capacity")
+            if pct is not None:
+                return pct
+        return None
+
+    def batteries(self):
+        """[(name, %)] of the connected devices that report it, lowest first."""
+        if self.error or not self.powered:
+            return []
+        return sorted(((d["name"], d["battery"]) for d in self.paired if d["battery"] is not None),
+                      key=lambda b: (b[1], b[0]))
 
     def start_scan(self, secs=20):
         if self.scanning or not self.powered:
@@ -661,6 +877,23 @@ def nm_fields(line):
     """Splits an `nmcli -t` line, honoring escaped ':'."""
     return [clean(p.replace("\\:", ":").replace("\\\\", "\\"))
             for p in re.split(r"(?<!\\):", line)]
+
+
+def wifi_qr_text(ssid, kind, password="", hidden=False):
+    """The text that phones understand as "join this network"."""
+    esc = lambda v: re.sub(r'([\\;,:"])', r"\\\1", v)
+    return f"WIFI:T:{kind};S:{esc(ssid)};" + (f"P:{esc(password)};" if password else "") \
+        + ("H:true;" if hidden else "") + ";"
+
+
+def qr_matrix(text):
+    """QR code as rows of booleans (True = dark), without margin. None if it fails."""
+    # Through stdin: as an argument, the password would show in the process list.
+    p = run("qrencode", "-t", "ASCII", "-m", "0", "-l", "L", "-8", "-o", "-", input=text)
+    if not ok(p):
+        return None
+    rows = [l for l in p.stdout.split("\n") if l]
+    return [[c == "#" for c in l.ljust(2 * len(rows))[::2]] for l in rows] or None
 
 
 class Wifi:
@@ -757,6 +990,34 @@ class Wifi:
         if self.iface:
             args += ["ifname", self.iface]
         return self._result(self._nm(*args, timeout=40))
+
+    def share(self, uuid):
+        """→ (error, {ssid, password, rows}) of a saved network, to show it as a QR code."""
+        if not shutil.which("qrencode"):
+            return "qrencode is missing:  sudo pacman -S qrencode", None
+        sec = "802-11-wireless-security."
+        p = self._nm("-s", "-t", "-m", "multiline", "-e", "no", "-f",
+                     f"802-11-wireless.ssid,802-11-wireless.hidden,{sec}key-mgmt,{sec}psk,{sec}wep-key0",
+                     "connection", "show", "uuid", uuid)
+        if not ok(p):
+            return self._result(p), None
+        f = dict(l.split(":", 1) for l in p.stdout.split("\n") if ":" in l)
+        ssid, mgmt = f.get("802-11-wireless.ssid", ""), f.get(sec + "key-mgmt", "")
+        psk, wep = f.get(sec + "psk", ""), f.get(sec + "wep-key0", "")
+        if mgmt in ("wpa-psk", "sae"):
+            kind, password = "WPA", psk
+        elif mgmt == "none":
+            kind, password = "WEP", wep
+        elif mgmt in ("", "owe"):
+            kind, password = "nopass", ""
+        else:
+            return "enterprise networks (802.1X) cannot be shared with a QR code", None
+        if kind != "nopass" and not password:
+            return "NetworkManager did not give the password of this network", None
+        rows = qr_matrix(wifi_qr_text(ssid, kind, password, f.get("802-11-wireless.hidden") == "yes"))
+        if not rows:
+            return "qrencode could not make the QR code", None
+        return None, dict(ssid=clean(ssid), password=clean(password), rows=rows)
 
     def set_radio(self, on):
         if on and shutil.which("rfkill"):
@@ -964,8 +1225,8 @@ def draw_system(scr, s, h, w):
         put(scr, y + 1, xb, pr.desc, hint)
 
     # battery
-    put(scr, 11, 2, G["sep"] * (w - 4), C("empty"))
-    y = 12
+    put(scr, 10, 2, G["sep"] * (w - 4), C("empty"))
+    y = 11
     put(scr, y, xl, "Battery", C("text"))
     b = s.bat
     if not b:
@@ -991,6 +1252,22 @@ def draw_system(scr, s, h, w):
             parts.append(f"health {b['health']}%")
         parts.append("plugged in" if b["ac"] else "on battery")
         put(scr, y + 1, xb, f" {G['dot']} ".join(parts), hint)
+
+    # busiest programs
+    y = 13
+    put(scr, y, xl, "Top CPU", hint)
+    if not s.apps.top:
+        put(scr, y, xb, "measuring…" if s.apps.top is None else "nothing busy", hint)
+    else:
+        x = xb
+        for i, (name, pct) in enumerate(s.apps.top):
+            sep = f" {G['dot']} " if i else ""
+            name, val = name[:16], f" {pct:.1f}%"
+            if x + len(sep + name + val) > w - 1:       # whole entries only
+                break
+            x += put(scr, y, x, sep, hint)
+            x += put(scr, y, x, name, C("text"))
+            x += put(scr, y, x, val, hint)
 
     if h < 23:
         return
@@ -1314,6 +1591,11 @@ def keys_net(scr, s, ch, h):
             elif not s.wifi.scanning:
                 threading.Thread(target=safe(s.wifi.rescan), daemon=True).start()
         s.t_net = 0
+    elif ch == "s" and tab == 2:
+        if v["section"] != 0:
+            report(s, "only saved networks can be shared: connect to it first")
+        elif items:
+            share_wifi(s, items[cur_index(v, items, keyf)])
     elif ch == "p":
         if obj.error:
             report(s, obj.error)
@@ -1384,6 +1666,78 @@ def connect_new_wifi(s, ssid, password):
             s.view[2]["section"] = 0
     start_task(s, f"Connecting to {ssid}…", lambda: wf.connect_new(ssid, password),
                done, f"connected to {ssid}")
+
+
+# ---------------------------------------------------------------- Wi-Fi as a QR code
+
+QR_SECS = 120             # it closes on its own: anyone who sees it can join
+
+
+def share_wifi(s, d):
+    def work():
+        err, qr = s.wifi.share(d["uuid"])
+        if qr:
+            s.qr = dict(qr, show=False, until=time.time() + QR_SECS)
+        return err
+    start_task(s, f"Preparing the QR code of {d['name']}…", work)
+
+
+def draw_qr(scr, s, h, w):
+    qr = s.qr
+    rows, n = qr["rows"], len(qr["rows"])
+    half = G["full"] == "█"                 # two modules per cell; without Unicode, two cells per module
+    room = h - 3                            # from row 1 to the message line
+    for margin in (4, 2):                   # 4 is the standard; phones also read it with 2
+        size = n + 2 * margin
+        th, tw = ((size + 1) // 2, size) if half else (size, 2 * size)
+        if th <= room and tw <= w - 2:
+            break
+    else:
+        put(scr, 3, 4, "The window is too small for the QR code", C("yellow") | curses.A_BOLD)
+        put(scr, 4, 4, f"It needs at least {tw + 2}x{th + 3} and this is {w}x{h}", C("dim"))
+        return
+
+    def dark(r, c):
+        r, c = r - margin, c - margin
+        return 0 <= r < n and 0 <= c < n and rows[r][c]
+
+    # Always black on white: many phones cannot read it inverted.
+    paper = color(16, 231) if HAS256 else color(curses.COLOR_BLACK, curses.COLOR_WHITE)
+    ink = color(231, 16) if HAS256 else color(curses.COLOR_WHITE, curses.COLOR_BLACK)
+    if not HAS_COLOR:
+        paper, ink = curses.A_REVERSE, 0
+    for y in range(th):
+        if half:
+            line = "".join(" ▄▀█"[2 * dark(2 * y, c) + dark(2 * y + 1, c)] for c in range(size))
+            put(scr, 1 + y, 2, line, paper)
+        else:
+            for c in range(size):
+                put(scr, 1 + y, 2 + 2 * c, "  ", ink if dark(y, c) else paper)
+
+    x = tw + 5
+    tx = w - x - 2
+    if tx < 20:
+        return
+    put(scr, 2, x, qr["ssid"][:tx], C("accent") | curses.A_BOLD)
+    put(scr, 4, x, "Point a phone camera"[:tx], C("text"))
+    put(scr, 5, x, "at it to join."[:tx], C("text"))
+    if not qr["password"]:
+        put(scr, 7, x, "Open network", C("yellow"))
+        return
+    put(scr, 7, x, "Password", C("dim"))
+    if not qr["show"]:
+        put(scr, 8, x, "Tab to show it", C("dim"))
+        return
+    pw = qr["password"]
+    for i in range(0, len(pw), tx):
+        put(scr, 8 + i // tx, x, pw[i:i + tx], C("text") | curses.A_BOLD)
+
+
+def keys_qr(s, ch):
+    if ch == "\t":
+        s.qr["show"] = not s.qr["show"]
+    elif ch in ("\x1b", "\n", "\r", curses.KEY_ENTER, "s", "q", "Q"):
+        s.qr = None
 
 
 # ---------------------------------------------------------------- password
@@ -1577,6 +1931,30 @@ WALLPAPER_SH = """#!/bin/sh
 # data: {data}
 mode=$1
 [ "$mode" = inicio ] && mode=start    # autostart line written by v006/v007
+today=$(date +%F)
+
+# Left running when there is a folder: at midnight (or on waking up after it) it starts
+# over with the next picture. It ends as soon as its swaybg does.
+if [ "$mode" = watch ]; then
+    while [ "$(date +%F)" = "$3" ]; do
+        sleep 60
+        kill -0 "$2" 2>/dev/null || exit 0
+    done
+    unset TUI_SKIP
+    exec "$0" start
+fi
+
+# Prints today's picture from a folder: they go in order, one a day, and then again.
+pick() {{
+    dir=$1
+    set --
+    for f in "$dir"*; do
+        case $f in {patterns}) [ -f "$f" ] && set -- "$@" "$f" ;; esac
+    done
+    [ $# -gt 0 ] || return 1
+    shift $(( ($(date -u -d "$today" +%s) / 86400 + ${{TUI_SKIP:-0}}) % $# ))
+    printf '%s\n' "$1"
+}}
 log="${{XDG_RUNTIME_DIR:-/tmp}}/thinkpad-tui-swaybg.log"
 
 # One line per monitor; "*" is any monitor without its own picture.
@@ -1588,6 +1966,13 @@ setsid swaybg "$@" >/dev/null 2>"$log" &
 new=$!
 sleep 1
 if ! kill -0 "$new" 2>/dev/null; then exit 4; fi
+# A folder may hold a picture that swaybg cannot open: try the following ones.
+if [ {daily} = yes ] && [ "${{TUI_SKIP:-0}}" -lt 5 ] && grep -q "Failed to load" "$log"; then
+    kill "$new"
+    TUI_SKIP=$(( ${{TUI_SKIP:-0}} + 1 ))
+    export TUI_SKIP
+    exec "$0" "$mode"
+fi
 if [ "$mode" != start ] && grep -q "Failed to load" "$log"; then kill "$new"; exit 5; fi
 
 # The new one is up: remove the old ones, or they stay underneath.
@@ -1599,8 +1984,24 @@ kill_others() {{
 kill_others
 # At login, another swaybg from the autostart may start a little later.
 if [ "$mode" = start ]; then sleep 3; kill_others; fi
+if [ {daily} = yes ]; then setsid "$0" watch "$new" "$today" >/dev/null 2>&1 & fi
 exit 0
 """
+
+
+def wallpaper_script(conf):
+    """conf: {output: picture, or folder if it ends in "/"}"""
+    lines = []
+    for out, path in sorted(conf.items()):
+        o, q = shlex.quote(out), shlex.quote(path)
+        if path.endswith("/"):
+            lines.append(f'f=$(pick {q}) && set -- "$@" -o {o} -m fill -i "$f"')
+        else:
+            lines.append(f'[ -f {q} ] && set -- "$@" -o {o} -m fill -i {q}')
+    patterns = "|".join("*" + "".join(f"[{c}{c.upper()}]" if c.isalpha() else c for c in ext)
+                        for ext in IMG_EXT)
+    return WALLPAPER_SH.format(data=json.dumps(conf), lines="\n".join(lines), patterns=patterns,
+                               daily="yes" if any(p.endswith("/") for p in conf.values()) else "no")
 
 
 class Desktop:
@@ -1616,6 +2017,7 @@ class Desktop:
         self.loaded = self.refreshing = False
         self.outputs, self.conf, self.other = [], {}, None
         self.persistent = False
+        self.daily = {}                 # {output: folder} of those that change every day
 
     # --- current wallpaper
 
@@ -1641,7 +2043,12 @@ class Desktop:
                 conf[names.get(out, out)] = (image, solid)
         live = {o: i for o, (i, _) in conf.items() if i}
         # A saved one may be missing if its picture was not there (e.g. an unmounted USB drive).
-        self.persistent = bool(live) and live.items() <= self._saved().items() and self._hooked()
+        saved = self._saved()
+        folders = {o: p for o, p in saved.items() if p.endswith("/")}
+        self.persistent = bool(live) and self._hooked() and all(
+            i == saved.get(o) or (o in folders and os.path.dirname(i) == os.path.dirname(folders[o]))
+            for o, i in live.items())
+        self.daily = folders if self.persistent else {}
         self.outputs, self.conf, self.other = outputs, conf, other
         self.loaded = True
 
@@ -1650,6 +2057,12 @@ class Desktop:
         if out is None and self.outputs:
             out = self.outputs[0]["name"]
         return self.conf.get(out) or self.conf.get("*") or (None, None)
+
+    def folder(self, out=None):
+        """Folder whose pictures take turns on a monitor, or None."""
+        if out is None and self.outputs:
+            out = self.outputs[0]["name"]
+        return self.daily.get(out if out in self.conf else "*")
 
     def _saved(self):
         txt = self._read(self.SCRIPT)
@@ -1748,18 +2161,16 @@ class Desktop:
         return conf
 
     def set(self, image, out=None):
-        """Returns (error, notice)."""
+        """image: a picture, or a folder ending in "/" to change every day. Returns (error, notice)."""
         err = self.problem()
         if err:
             return err, None
-        if not os.path.isfile(image):
-            return "the image no longer exists", None
+        if not (os.path.isdir if image.endswith("/") else os.path.isfile)(image):
+            return f"the {'folder' if image.endswith('/') else 'image'} no longer exists", None
         self.refresh()
         before = self._read(self.SCRIPT)
         conf = self._new_conf(image, out)
-        lines = "\n".join(f'[ -f {q} ] && set -- "$@" -o {shlex.quote(o)} -m fill -i {q}'
-                          for o, q in ((o, shlex.quote(i)) for o, i in sorted(conf.items())))
-        self._write_script(WALLPAPER_SH.format(data=json.dumps(conf), lines=lines))
+        self._write_script(wallpaper_script(conf))
         p = run("sh", self.SCRIPT, timeout=15)
         if not ok(p):
             if before:
@@ -2073,7 +2484,9 @@ def draw_desktop(scr, s, h, w):
         return
     folder, name = os.path.split(image)
     x = 4 + put(scr, y, 4, clean(name)[:w - 6], C("text") | curses.A_BOLD)
-    put(scr, y, x + 2, clean(tilde(folder)), C("dim"))
+    x += 2 + put(scr, y, x + 2, clean(tilde(folder)), C("dim"))
+    if d.folder(s.mon):
+        put(scr, y + 1, 4, "Changes every day with the pictures in this folder", C("cyan"))
     draw_preview(scr, s, image, y + 2, 4, w - 8, h - y - 5)
 
 
@@ -2086,6 +2499,8 @@ def draw_tiles(scr, s, names, y, h, w):
         put(scr, y, x, clean(n)[:room], C("accent") | curses.A_BOLD)
         what = clean(os.path.basename(image)) if image else f"color {clean(solid)}" if solid else "no wallpaper"
         put(scr, y + 1, x, what[:room], C("text" if image else "yellow"))
+        if s.desk.folder(n):
+            put(scr, y + 2, x, "changes every day"[:room], C("cyan"))
         if image:
             draw_preview(scr, s, image, y + 3, x, room, h - y - 6)
 
@@ -2123,6 +2538,8 @@ def draw_picker(scr, s, h, w):
     if it["dir"]:
         put(scr, y0, px, ("Enter: up one folder" if it["name"] == ".." else "Enter: open folder")[:pw],
             C("dim"))
+        if it["name"] != "..":
+            put(scr, y0 + 1, px, "d: a picture a day from it"[:pw], C("dim"))
     else:
         used = draw_preview(scr, s, it["path"], y0, px, pw, rows - 2)
         put(scr, y0 + used + 1, px, f"{it['size'] / 1e6:.1f} MB"[:pw], C("dim"))
@@ -2158,20 +2575,36 @@ def keys_desktop(scr, s, ch, h):
     elif ch == ".":
         pk["hidden"] = not pk["hidden"]
         goto(s, pk["path"], it and it["path"])
+    elif ch == "d":
+        choose_daily(s, it["path"] if it and it["dir"] and it["name"] != ".." else pk["path"])
     elif it and it["dir"]:
         if enter or ch in (curses.KEY_RIGHT, "l"):
             goto(s, it["path"], pk["path"])
     elif it and enter:
-        choose_wallpaper(s, it)
+        choose_wallpaper(s, it["path"], clean(it["name"]))
 
 
-def choose_wallpaper(s, it):
-    name, mon = clean(it["name"]), s.mon
+def choose_daily(s, folder):
+    """The selected folder or, on a picture, the one it is in."""
+    try:
+        n = list_dir(folder, False)[1]      # fondo.sh skips the hidden ones too
+    except OSError as e:
+        report(s, f"cannot open {clean(tilde(folder))}: {e.strerror}")
+        return
+    name = clean(tilde(folder))
+    if n < 2:
+        report(s, f"to change every day, {name} needs at least two pictures")
+    else:
+        choose_wallpaper(s, os.path.join(folder, ""), f"a picture a day from {name}")
+
+
+def choose_wallpaper(s, path, name):
+    mon = s.mon
 
     def work():
-        err, note = s.desk.set(it["path"], mon)
+        err, note = s.desk.set(path, mon)
         if not err:
-            s.last_dir, s.picker = os.path.dirname(it["path"]), None
+            s.last_dir, s.picker = os.path.dirname(path), None
             s.note = f"wallpaper set{' on ' + clean(mon) if mon else ''}: {name}" if not note else f"wallpaper set; {note}"
         return err
 
@@ -2268,6 +2701,29 @@ def suspended(scr):
         scr.refresh()
 
 
+# ---------------------------------------------------------------- notices line
+
+BT_LOW = 20               # % from which a device's battery is a warning
+
+
+def draw_notices(scr, s, w):
+    """Row 1, in every tab: microphone and camera in use, and Bluetooth batteries."""
+    parts = []
+    for what, names in (("Microphone", s.use.mic), ("Camera", s.use.cam)):
+        if names:
+            more = f" +{len(names) - 2}" if len(names) > 2 else ""
+            parts.append((f"{G['on']} {what}: {', '.join(names[:2])}{more}", C("red") | curses.A_BOLD))
+    for name, pct in s.bt.batteries():
+        low = pct <= BT_LOW
+        parts.append((f"{name[:20]} {pct}%{' low battery' if low else ''}",
+                      C("yellow") | curses.A_BOLD if low else C("dim")))
+    x = 2
+    for text, attr in parts:
+        if x > 2 and x + len(text) > w - 2:         # whole or not at all
+            continue
+        x += put(scr, 1, x, text, attr) + 3
+
+
 # ---------------------------------------------------------------- main loop
 
 def draw(scr, s):
@@ -2293,7 +2749,11 @@ def draw(scr, s):
     if x + len(right) + 3 < w:
         put(scr, 0, w - 2 - len(right), right, ta)
 
-    (draw_system, draw_bt, draw_wifi, draw_desktop)[s.tab](scr, s, h, w)
+    if s.qr:
+        draw_qr(scr, s, h, w)
+    else:
+        draw_notices(scr, s, w)
+        (draw_system, draw_bt, draw_wifi, draw_desktop)[s.tab](scr, s, h, w)
 
     # message / operation in progress
     if s.busy:
@@ -2301,22 +2761,26 @@ def draw(scr, s):
     elif s.msg:
         put(scr, h - 2, 2, s.msg, (C("green") if s.msg_ok else C("red")) | curses.A_BOLD)
 
-    if s.modal:
+    if s.qr:
+        help_bar(scr, h, (("Tab", "show password"), ("Esc", "close")) if s.qr["password"] else
+                 (("Esc", "close"),))
+    elif s.modal:
         draw_modal(scr, s, h, w)
         help_bar(scr, h, (("Enter", "connect"), ("Tab", "show"), ("Esc", "cancel")))
     elif s.tab == 0:
         help_bar(scr, h, (("Tab", "tab"), (G["ud"], "select"), (G["lr"], "adjust"),
                           ("m", "mute"), ("q", "quit")))
     elif s.tab == 3 and s.picker:
-        help_bar(scr, h, ((G["ud"], "select"), ("Enter", "set/open"), (G["lr"][0], "up"),
+        help_bar(scr, h, ((G["ud"], "select"), ("Enter", "set"), ("d", "daily"), (G["lr"][0], "up"),
                           ("v", "view"), (".", "hidden"), ("Esc", "back")))
     elif s.tab == 3:
         pick = ((G["lr"], "monitor"),) if len(monitors(s)) > 1 else ()
         help_bar(scr, h, (("Tab", "tab"), *pick, ("Enter", "choose picture"), ("v", "view"),
                           ("q", "quit")))
     else:
+        last = ("s", "QR") if s.tab == 2 and s.view[2]["section"] == 0 else ("r", "search")
         help_bar(scr, h, (("Tab", "tab"), (G["lr"], "section"), (G["ud"], "select"),
-                          ("Enter", "connect"), ("p", "on/off"), ("r", "search"), ("q", "quit")))
+                          ("Enter", "connect"), ("p", "on/off"), last, ("q", "quit")))
     scr.refresh()
     paint_overlay(s)
 
@@ -2340,6 +2804,7 @@ def main(scr):
     s = State()
     s.bl, s.vol, s.prof = Backlight(), Volume(), detect_profile()
     s.cpu, s.fan, s.bt, s.wifi = CpuInfo(), Fan(), Bluetooth(), Wifi()
+    s.apps = TopApps()
     s.tab = s.sel = 0
     s.view = {t: dict(section=0, idx=[0, 0], key=[None, None]) for t in (1, 2)}
     s.desk = Desktop()
@@ -2347,7 +2812,8 @@ def main(scr):
     s.prev = Previews() if s.desk.present else None
     s.picker = s.last_dir = s.note = None
     s.overlay, s.pix, s.painted, s.mon = [], {}, None, None
-    s.modal = s.busy = None
+    s.modal = s.busy = s.qr = None
+    s.use = InUse()
     s.msg, s.msg_ok, s.msg_until = "", False, 0.0
     s.fan_guard = 0.0
     refresh_system(s)
@@ -2355,7 +2821,7 @@ def main(scr):
         s.prof.read()
     t_fast = time.time() + 1
     t_slow = t_fast + 4
-    s.t_net = 0.0
+    s.t_net = t_use = t_bt = 0.0
 
     try:
         while True:
@@ -2364,6 +2830,8 @@ def main(scr):
                 refresh_system(s)
                 fan_guard(s)
                 t_fast = now + 1
+            if s.tab == 0:
+                s.apps.read()
             if now >= t_slow:
                 if s.prof:
                     s.prof.read()
@@ -2371,6 +2839,14 @@ def main(scr):
             if s.tab and now >= s.t_net:
                 start_refresh((s.bt, s.wifi, s.desk)[s.tab - 1])
                 s.t_net = now + (1 if s.tab == 1 and s.bt.scanning else 2)
+            if now >= t_use:
+                start_refresh(s.use)
+                t_use = now + InUse.EVERY
+            if s.tab != 1 and now >= t_bt:      # in its own tab it is already refreshed
+                start_refresh(s.bt)
+                t_bt = now + 30
+            if s.qr and now > s.qr["until"]:
+                s.qr = None
             if s.msg and now > s.msg_until:
                 s.msg = ""
 
@@ -2386,7 +2862,9 @@ def main(scr):
 
             s.painted = None                # after a key press or a resize, redraw the picture
             h, _ = scr.getmaxyx()
-            if s.modal:
+            if s.qr:
+                keys_qr(s, ch)
+            elif s.modal:
                 keys_modal(s, ch)
             elif ch in ("q", "Q"):
                 break
