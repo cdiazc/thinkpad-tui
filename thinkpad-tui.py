@@ -3,7 +3,7 @@
 thinkpad-tui — terminal panel for the ThinkPad L490 running Arch Linux.
 
 Tabs
-  1 System     brightness · volume · CPU profile · fan · battery · processor
+  1 System     brightness · volume · CPU profile · fan · battery · busiest programs · processor
   2 Bluetooth  paired devices and search for new ones   (bluetoothctl)
   3 Wi-Fi      saved networks and search for new ones   (NetworkManager)
   4 Desktop    wallpaper in labwc; only shown in a graphical session  (swaybg)
@@ -345,6 +345,105 @@ class CpuInfo:
         t = read_int(self.temp_path) if self.temp_path else None
         self.temp = t / 1000 if t is not None else None
         self.fan = read_int(self.fan_path) if self.fan_path else None
+
+
+# ---------------------------------------------------------------- busiest programs
+
+INTERPRETER = re.compile(r"(python|perl|ruby|node|nodejs|electron|sh|bash|dash|zsh|fish)[\d.]*$")
+SCRIPT_EXT = re.compile(r"\.(py|js|mjs|cjs|sh|pl|rb|asar)$")
+VAGUE_NAMES = ("", ".", "app", "bin", "cli", "dist", "index", "main", "__main__", "resources")
+
+
+def script_name(args):
+    """Program an interpreter is running: 'python3 /opt/foo/main.py' → 'foo'."""
+    for a in args[1:]:
+        if a in ("-c", "-e"):               # code given on the command line: no file
+            return None
+        if a.startswith("-"):
+            continue
+        parts = a.split("/")
+        while parts:
+            name = SCRIPT_EXT.sub("", parts.pop())
+            if name not in VAGUE_NAMES:
+                return name
+        return None
+    return None
+
+
+class TopApps:
+    """Programs using the most CPU, adding up all the processes of each one.
+
+    It is only a hint about battery use: the screen, the GPU and the radios are not
+    counted, and neither are processes that start and end between two samples.
+    """
+    COUNT = 3
+    EVERY = 3                 # seconds between samples
+    STALE = 10                # after a longer gap (another tab, suspend) start over
+
+    def __init__(self):
+        self.top = None       # [(name, % of the whole processor)], None while measuring
+        self.due = 0.0
+        self._at, self._prev = None, {}
+        self._capacity = os.sysconf("SC_CLK_TCK") * (os.cpu_count() or 1)   # ticks per second
+
+    @staticmethod
+    def _scan():
+        """{pid: (start time, parent, is kernel thread, CPU ticks, short name)}"""
+        procs = {}
+        for pid in filter(str.isdigit, os.listdir("/proc")):
+            try:
+                with open(f"/proc/{pid}/stat", errors="replace") as f:
+                    head, _, tail = f.read().rpartition(")")
+            except OSError:                 # it has just ended
+                continue
+            v = tail.split()
+            procs[int(pid)] = (v[19], int(v[1]), bool(int(v[6]) & 0x200000),
+                               int(v[11]) + int(v[12]), head.partition("(")[2])
+        return procs
+
+    @classmethod
+    def _name(cls, pid, procs):
+        _, parent, kernel, _, comm = procs[pid]
+        if kernel:
+            return "kernel"
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                args = os.fsdecode(f.read()).split("\0")[:-1]
+        except OSError:
+            args = []
+        try:
+            exe = os.path.basename(os.readlink(f"/proc/{pid}/exe")).removesuffix(" (deleted)")
+        except OSError:                     # another user's process; comm is cut at 15 letters
+            exe = os.path.basename(args[0]) if args else ""
+            if not exe.startswith(comm):
+                exe = comm
+        if INTERPRETER.match(exe):
+            if parent in procs and any("--type=" in a for a in args):
+                return cls._name(parent, procs)      # Electron helper: the app is its parent
+            return script_name(args) or exe
+        return exe
+
+    def read(self):
+        now = time.monotonic()
+        if now < self.due:
+            return
+        procs = self._scan()
+        elapsed = now - self._at if self._at is not None else None
+        if elapsed is None or elapsed > self.STALE:
+            self.top, self.due = None, now + 1
+        else:
+            used = {}
+            for pid, (start, _, _, ticks, _) in procs.items():
+                delta = ticks - self._prev.get((pid, start), 0)
+                if delta > 0:
+                    name = clean(self._name(pid, procs))
+                    used[name] = used.get(name, 0) + delta
+            pcts = [(n, 100 * d / (elapsed * self._capacity)) for n, d in used.items()]
+            pcts = [(n, p) for n, p in pcts if p >= 0.05]        # the rest would show as 0.0 %
+            self.top = sorted(pcts, key=lambda a: (-a[1], a[0]))[:self.COUNT]
+            self.due = now + self.EVERY
+        self._at = now
+        self._prev = {(pid, p[0]): p[3] for pid, p in procs.items()}
 
 
 # ---------------------------------------------------------------- root writes
@@ -964,8 +1063,8 @@ def draw_system(scr, s, h, w):
         put(scr, y + 1, xb, pr.desc, hint)
 
     # battery
-    put(scr, 11, 2, G["sep"] * (w - 4), C("empty"))
-    y = 12
+    put(scr, 10, 2, G["sep"] * (w - 4), C("empty"))
+    y = 11
     put(scr, y, xl, "Battery", C("text"))
     b = s.bat
     if not b:
@@ -991,6 +1090,22 @@ def draw_system(scr, s, h, w):
             parts.append(f"health {b['health']}%")
         parts.append("plugged in" if b["ac"] else "on battery")
         put(scr, y + 1, xb, f" {G['dot']} ".join(parts), hint)
+
+    # busiest programs
+    y = 13
+    put(scr, y, xl, "Top CPU", hint)
+    if not s.apps.top:
+        put(scr, y, xb, "measuring…" if s.apps.top is None else "nothing busy", hint)
+    else:
+        x = xb
+        for i, (name, pct) in enumerate(s.apps.top):
+            sep = f" {G['dot']} " if i else ""
+            name, val = name[:16], f" {pct:.1f}%"
+            if x + len(sep + name + val) > w - 1:       # whole entries only
+                break
+            x += put(scr, y, x, sep, hint)
+            x += put(scr, y, x, name, C("text"))
+            x += put(scr, y, x, val, hint)
 
     if h < 23:
         return
@@ -2340,6 +2455,7 @@ def main(scr):
     s = State()
     s.bl, s.vol, s.prof = Backlight(), Volume(), detect_profile()
     s.cpu, s.fan, s.bt, s.wifi = CpuInfo(), Fan(), Bluetooth(), Wifi()
+    s.apps = TopApps()
     s.tab = s.sel = 0
     s.view = {t: dict(section=0, idx=[0, 0], key=[None, None]) for t in (1, 2)}
     s.desk = Desktop()
@@ -2364,6 +2480,8 @@ def main(scr):
                 refresh_system(s)
                 fan_guard(s)
                 t_fast = now + 1
+            if s.tab == 0:
+                s.apps.read()
             if now >= t_slow:
                 if s.prof:
                     s.prof.read()

@@ -2,13 +2,13 @@
 
 A terminal panel for controlling a ThinkPad L490 running Arch Linux. It is a single Python file.
 
-![System tab: brightness, volume, CPU profile, battery, processor and fan](screenshots/system.png)
+![System tab: brightness, volume, CPU profile, battery, busiest programs, processor and fan](screenshots/system.png)
 
 ## What it does
 
 | Tab | What it is for |
 | --- | --- |
-| **1 System** | Brightness, volume, CPU profile, fan, battery and processor |
+| **1 System** | Brightness, volume, CPU profile, fan, battery, busiest programs and processor |
 | **2 Bluetooth** | Paired devices and search for new ones |
 | **3 Wi-Fi** | Saved networks and search for new ones |
 | **4 Desktop** | Wallpaper in labwc, with a preview and optionally a different picture per monitor |
@@ -66,6 +66,12 @@ echo "options thinkpad_acpi fan_control=1" | sudo tee /etc/modprobe.d/thinkpad_a
 ```
 
 Changing the level asks for sudo. If the CPU reaches 85 °C with a low manual level, the panel tries to put the fan back on automatic. This protection only works while the panel is open.
+
+## Top CPU
+
+The line under the battery shows the three programs using the most processor, adding up all the processes of each one. The percentages are of the whole processor, like **Usage**, and refresh every 3 seconds while the System tab is open.
+
+It is a hint about what is draining the battery, not a measurement: the screen, the graphics chip and the Wi-Fi also use power and are not counted.
 
 ## Wallpaper
 
