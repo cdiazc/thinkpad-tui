@@ -13,6 +13,7 @@ and the battery of the connected Bluetooth devices.
 
 Dependencies:  brightnessctl  wireplumber  bluez  bluez-utils  networkmanager
 Desktop:       swaybg
+Session:       swaylock                → lock the screen before suspending
 Optional:      power-profiles-daemon   → CPU profile without sudo
                qrencode                → share a Wi-Fi network as a QR code
                python-pillow (or imagemagick, or ffmpeg)   → preview pictures before choosing
@@ -49,6 +50,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -2631,7 +2633,7 @@ SESSION = (          # (name, what it does, warning when confirming, message whi
     ("Log out", "close this session", UNSAVED, "Logging out…"),
     ("Power off", "turn the laptop off", UNSAVED, "Powering off…"),
     ("Reboot", "restart the laptop", UNSAVED, "Rebooting…"),
-    ("Suspend", "sleep, keeping programs open", "Programs stay open.", "Suspending…"),
+    ("Suspend", "lock the screen and sleep", None, "Suspending…"),
 )
 
 
@@ -2668,10 +2670,44 @@ def power(verb):
     return None if ok(p) else first_err(p, "systemctl did not answer")
 
 
-def session_action(s, i):
+def lock_plan():
+    """(can the screen be locked before suspending?, what to say when confirming)"""
+    if not has_gui():
+        return False, "The screen will NOT be locked here."
+    if not shutil.which("swaylock"):
+        return False, "It will NOT lock: swaylock is missing."
+    return True, "The screen will be locked."
+
+
+def lock_screen():
+    """Returns once the screen is locked. The errors go to a file, not a pipe: swaylock
+    stays in the background with it open, and reading a pipe would wait for the unlock."""
+    with tempfile.TemporaryFile("w+", errors="replace") as log:
+        try:
+            p = subprocess.run(["swaylock", "-f"], stdin=subprocess.DEVNULL,
+                               stdout=log, stderr=log, timeout=15)
+        except OSError as e:
+            return e.strerror
+        except subprocess.TimeoutExpired:
+            return "swaylock did not answer"
+        if p.returncode == 0:
+            return None
+        log.seek(0)
+        lines = log.read().strip().splitlines()
+        return clean(lines[-1])[:80] if lines else "swaylock failed"
+
+
+def lock_and_suspend(lock):
+    """If it was going to lock and cannot, it does not suspend."""
+    err = lock_screen() if lock else None
+    return f"not suspended, could not lock: {err}" if err else power("suspend")
+
+
+def session_action(s, i, lock):
     work = (log_out, lambda: power("poweroff"), lambda: power("reboot"),
-            lambda: power("suspend"))[i]
-    start_task(s, SESSION[i][3], work)
+            lambda: lock_and_suspend(lock))[i]
+    # An error may be left behind the lock screen: give time to unlock and read it.
+    start_task(s, SESSION[i][3], work, secs=60 if lock else 8)
 
 
 def draw_session(scr, s, h, w):
@@ -2692,11 +2728,14 @@ def keys_session(s, ch):
         if s.busy:
             report(s, "wait, an operation is in progress")
         else:
-            s.confirm = dict(action=s.ses_sel, yes=False)   # Enter twice must not power off
+            warning = SESSION[s.ses_sel][2]
+            lock, warning = (False, warning) if warning else lock_plan()
+            # Cancel first: Enter twice must not power off
+            s.confirm = dict(action=s.ses_sel, yes=False, lock=lock, warning=warning)
 
 
 def draw_confirm(scr, s, h, w):
-    name, _, warning, _ = SESSION[s.confirm["action"]]
+    name, warning = SESSION[s.confirm["action"]][0], s.confirm["warning"]
     bx, by, bw = draw_box(scr, h, w)
     put(scr, by + 1, bx + 2, f"{name}?", C("accent") | curses.A_BOLD)
     put(scr, by + 3, bx + 2, warning[:bw - 4], C("text"))
@@ -2719,7 +2758,7 @@ def keys_confirm(s, ch):
     elif ch in ("\n", "\r", curses.KEY_ENTER):
         s.confirm = None
         if c["yes"]:
-            session_action(s, c["action"])
+            session_action(s, c["action"], c["lock"])
 
 
 # ---------------------------------------------------------------- tasks and messages
@@ -2747,7 +2786,7 @@ def safe(fn):
     return wrapper
 
 
-def start_task(s, text, fn, then=None, ok_text=None):
+def start_task(s, text, fn, then=None, ok_text=None, secs=4):
     """Runs a slow operation (connect, pair…) without freezing the interface."""
     if s.busy:
         report(s, "wait, an operation is in progress")
@@ -2762,7 +2801,7 @@ def start_task(s, text, fn, then=None, ok_text=None):
         if then:
             safe(then)()
         s.busy = None
-        report(s, err, ok_text)
+        report(s, err, ok_text, secs)
     threading.Thread(target=work, daemon=True).start()
 
 
