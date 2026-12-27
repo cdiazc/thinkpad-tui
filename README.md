@@ -39,6 +39,7 @@ Optional:
 | Package | What it is for |
 | --- | --- |
 | `swaybg` | Setting the wallpaper from the Desktop tab |
+| `swaylock` | Locking the screen before suspending from the Session tab |
 | `python-pillow` | Previewing pictures before choosing them (`imagemagick` or `ffmpeg` also work) |
 | `qrencode` | Sharing a Wi-Fi network as a QR code |
 | `power-profiles-daemon` | Changing the CPU profile without sudo |
@@ -101,7 +102,9 @@ The QR code contains the password, so anyone who sees it can join. It is only sh
 
 Every action asks first, with **Cancel** selected: press `→` and `Enter` to go ahead.
 
-Logging out closes labwc or, outside it, ends the current login session. Powering off, rebooting and suspending use `systemctl` and do not ask for a password; if a program or another logged-in user is blocking the action, nothing happens and the panel shows who. Suspending does not lock the screen by itself.
+Logging out closes labwc or, outside it, ends the current login session. Powering off, rebooting and suspending use `systemctl` and do not ask for a password; if a program or another logged-in user is blocking the action, nothing happens and the panel shows who.
+
+Suspending locks the screen first with `swaylock`, using its own settings (`~/.config/swaylock/config`). If locking fails, it does not suspend. Without `swaylock`, or outside the graphical session, it still suspends, but the question warns that the screen will not be locked.
 
 ## Bluetooth battery
 
