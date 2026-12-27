@@ -12,14 +12,17 @@ A terminal panel for controlling a ThinkPad L490 running Arch Linux. It is a sin
 | **2 Bluetooth** | Paired devices, their battery, and search for new ones |
 | **3 Wi-Fi** | Saved networks, sharing them as a QR code, and search for new ones |
 | **4 Desktop** | Wallpaper in labwc, with a preview and optionally a different picture per monitor or per day |
+| **5 Session** | Log out, power off, reboot and suspend, always asking first |
 
 The line under the tabs is the same in all of them. It says which programs are using the microphone or the camera, and the battery of the connected Bluetooth devices, with a warning at 20% or less.
 
-The Desktop tab only appears in a graphical session, and for now it only works with labwc.
+The Desktop tab only appears in a graphical session, and for now it only works with labwc. Without it, Session is number 4.
 
 ![Desktop tab: list of pictures and wallpaper preview](screenshots/desktop.png)
 
 ![Wi-Fi network shared as a QR code](screenshots/wifi-qr.png)
+
+![Session tab asking before powering off](screenshots/session.png)
 
 _Screenshots taken on a test desktop with sample values._
 
@@ -52,10 +55,10 @@ The terminal must be at least 46×16.
 
 | Key | Action |
 | --- | --- |
-| `Tab` or `1` to `4` | Change tab |
+| `Tab` or `1` to `5` | Change tab |
 | `↑` `↓` | Select |
 | `←` `→` | Adjust, change section or choose monitor |
-| `Enter` | Connect, or choose a picture in Desktop |
+| `Enter` | Connect, choose a picture in Desktop, or choose an action in Session |
 | `m` | Mute |
 | `p` | Turn Bluetooth or Wi-Fi on or off |
 | `r` | Search for devices or networks |
@@ -93,6 +96,12 @@ The notice is checked every 3 seconds while the panel is open. The microphone is
 ## Sharing the Wi-Fi
 
 The QR code contains the password, so anyone who sees it can join. It is only shown on request and closes after 2 minutes. `Tab` also shows the password as text. Enterprise networks (802.1X) cannot be shared this way.
+
+## Session
+
+Every action asks first, with **Cancel** selected: press `→` and `Enter` to go ahead.
+
+Logging out closes labwc or, outside it, ends the current login session. Powering off, rebooting and suspending use `systemctl` and do not ask for a password; if a program or another logged-in user is blocking the action, nothing happens and the panel shows who. Suspending does not lock the screen by itself.
 
 ## Bluetooth battery
 

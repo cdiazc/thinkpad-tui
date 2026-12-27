@@ -7,6 +7,7 @@ Tabs
   2 Bluetooth  paired devices and search for new ones   (bluetoothctl)
   3 Wi-Fi      saved networks and search for new ones   (NetworkManager)
   4 Desktop    wallpaper in labwc; only shown in a graphical session  (swaybg)
+  5 Session    log out, power off, reboot and suspend, always asking first  (systemd)
 The line under the tabs says which programs are using the microphone or the camera,
 and the battery of the connected Bluetooth devices.
 
@@ -26,7 +27,7 @@ Fan: thinkpad_acpi ships with fan control disabled. To enable it:
 and reboot. Changing the level asks for sudo. If the CPU reaches 85 °C with a low
 manual level, the panel tries to put the fan back on "auto".
 
-Keys:  Tab / 1 2 3 4 tab   ↑↓ select   ←→ adjust or section   Enter connect
+Keys:  Tab / 1 to 5 tab   ↑↓ select   ←→ adjust or section   Enter connect
        m mute   p on/off   r search   q quit
        in Wi-Fi: s shares a saved network as a QR code
        in Desktop, choosing a picture: d uses the whole folder, one picture a day
@@ -43,6 +44,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -53,7 +55,7 @@ import time
 STEP = int(os.environ.get("BTUI_STEP", "5"))
 BRIGHT_MIN = 1            # never 0 %: on the L490 that turns the panel off
 FAN_SAFE_TEMP = 85        # °C from which the fan is forced back to auto
-TABS = ("System", "Bluetooth", "Wi-Fi", "Desktop")
+TABS = ("System", "Bluetooth", "Wi-Fi", "Desktop", "Session")
 
 G = dict(full="█", empty="█", empty_nc="░", spark="▁▂▃▄▅▆▇█", sig="▂▄▆█",
          spin="⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏", sel="▶", logo="◆", bolt="↯", dot="·", sep="─",
@@ -1742,8 +1744,8 @@ def keys_qr(s, ch):
 
 # ---------------------------------------------------------------- password
 
-def draw_modal(scr, s, h, w):
-    m = s.modal
+def draw_box(scr, h, w):
+    """Empty dialog with 5 lines inside. Returns its left column, top row and width."""
     bw = min(56, w - 4)
     bx, by = (w - bw) // 2, max(3, h // 2 - 4)
     tl, tr, bl, br, hz, vt = G["box"]
@@ -1755,6 +1757,12 @@ def draw_modal(scr, s, h, w):
         put(scr, by + i, bx + 1, " " * (bw - 2), body)
         put(scr, by + i, bx + bw - 1, vt, border)
     put(scr, by + 6, bx, bl + hz * (bw - 2) + br, border)
+    return bx, by, bw
+
+
+def draw_modal(scr, s, h, w):
+    m = s.modal
+    bx, by, bw = draw_box(scr, h, w)
     put(scr, by + 1, bx + 2, f"Password for {m['ssid']}"[:bw - 4], C("accent") | curses.A_BOLD)
     shown = m["buf"] if m["show"] else G["bullet"] * len(m["buf"])
     room = bw - 6
@@ -2616,6 +2624,104 @@ def choose_wallpaper(s, path, name):
     start_task(s, f"Setting {name}…", work, done)
 
 
+# ---------------------------------------------------------------- session
+
+UNSAVED = "Unsaved work will be lost."
+SESSION = (          # (name, what it does, warning when confirming, message while doing it)
+    ("Log out", "close this session", UNSAVED, "Logging out…"),
+    ("Power off", "turn the laptop off", UNSAVED, "Powering off…"),
+    ("Reboot", "restart the laptop", UNSAVED, "Rebooting…"),
+    ("Suspend", "sleep, keeping programs open", "Programs stay open.", "Suspending…"),
+)
+
+
+def labwc_pid():
+    """The labwc this panel runs in, or None."""
+    if not has_gui():
+        return None
+    pids = [str(pid) for pid, name, _ in my_procs() if name == "labwc"]
+    pid = os.environ.get("LABWC_PID")
+    if pid in pids:
+        return int(pid)
+    return int(pids[0]) if len(pids) == 1 else None     # with several, do not guess
+
+
+def log_out():
+    pid = labwc_pid()
+    if pid:
+        try:
+            os.kill(pid, signal.SIGTERM)                # same as labwc --exit
+        except OSError as e:
+            return f"could not close labwc: {e.strerror}"
+        return None
+    sid = os.environ.get("XDG_SESSION_ID")
+    if not sid:
+        return "cannot tell which session this is"
+    p = run("loginctl", "--no-ask-password", "terminate-session", sid, timeout=15)
+    return None if ok(p) else first_err(p, "loginctl did not answer")
+
+
+def power(verb):
+    """No password prompt: it would be drawn over the panel. If a program or another user
+    is blocking it, systemctl refuses and says who."""
+    p = run("systemctl", "--no-ask-password", "--check-inhibitors=yes", verb, timeout=15)
+    return None if ok(p) else first_err(p, "systemctl did not answer")
+
+
+def session_action(s, i):
+    work = (log_out, lambda: power("poweroff"), lambda: power("reboot"),
+            lambda: power("suspend"))[i]
+    start_task(s, SESSION[i][3], work)
+
+
+def draw_session(scr, s, h, w):
+    draw_header(scr, "Session", ())
+    for i, (name, what, _, _) in enumerate(SESSION):
+        y, sel = 4 + 2 * i, i == s.ses_sel
+        put(scr, y, 2, G["sel"] if sel else " ", C("accent") | curses.A_BOLD)
+        put(scr, y, 4, name, (C("accent") | curses.A_BOLD) if sel else C("text"))
+        put(scr, y, 15, what, C("dim"))
+
+
+def keys_session(s, ch):
+    if ch in (curses.KEY_UP, "k"):
+        s.ses_sel = (s.ses_sel - 1) % len(SESSION)
+    elif ch in (curses.KEY_DOWN, "j"):
+        s.ses_sel = (s.ses_sel + 1) % len(SESSION)
+    elif ch in ("\n", "\r", curses.KEY_ENTER):
+        if s.busy:
+            report(s, "wait, an operation is in progress")
+        else:
+            s.confirm = dict(action=s.ses_sel, yes=False)   # Enter twice must not power off
+
+
+def draw_confirm(scr, s, h, w):
+    name, _, warning, _ = SESSION[s.confirm["action"]]
+    bx, by, bw = draw_box(scr, h, w)
+    put(scr, by + 1, bx + 2, f"{name}?", C("accent") | curses.A_BOLD)
+    put(scr, by + 3, bx + 2, warning[:bw - 4], C("text"))
+    x = bx + 2
+    for text, active in (("Cancel", not s.confirm["yes"]), (name, s.confirm["yes"])):
+        attr = (C("accent") | curses.A_REVERSE | curses.A_BOLD) if active else C("dim")
+        x += put(scr, by + 5, x, f" {text} ", attr) + 2
+
+
+def keys_confirm(s, ch):
+    c = s.confirm
+    if ch in (curses.KEY_LEFT, "h"):
+        c["yes"] = False
+    elif ch in (curses.KEY_RIGHT, "l"):
+        c["yes"] = True
+    elif ch == "\t":
+        c["yes"] = not c["yes"]
+    elif ch in ("\x1b", "q", "Q"):
+        s.confirm = None
+    elif ch in ("\n", "\r", curses.KEY_ENTER):
+        s.confirm = None
+        if c["yes"]:
+            session_action(s, c["action"])
+
+
 # ---------------------------------------------------------------- tasks and messages
 
 class State:
@@ -2740,9 +2846,10 @@ def draw(scr, s):
     ta = title_attr()
     put(scr, 0, 0, " " * (w - 1), ta)
     x = 1 + put(scr, 0, 1, G["logo"] + " ", ta)
-    for i, name in enumerate(TABS[:s.ntabs]):
-        lab = f" {i + 1} {name} " if w >= 54 or i == s.tab else f" {i + 1} "
-        x += put(scr, 0, x, lab, title_attr(i == s.tab)) + 1
+    wide = w >= 11 + sum(len(TABS[t]) + 4 for t in s.tabs)
+    for i, t in enumerate(s.tabs):
+        lab = f" {i + 1} {TABS[t]} " if wide or t == s.tab else f" {i + 1} "
+        x += put(scr, 0, x, lab, title_attr(t == s.tab)) + 1
     right = time.strftime("%H:%M")
     if s.bat:
         right = f"{s.bat['pct']}%{' ' + G['bolt'] if s.bat['ac'] else ''}   {right}"
@@ -2753,7 +2860,7 @@ def draw(scr, s):
         draw_qr(scr, s, h, w)
     else:
         draw_notices(scr, s, w)
-        (draw_system, draw_bt, draw_wifi, draw_desktop)[s.tab](scr, s, h, w)
+        (draw_system, draw_bt, draw_wifi, draw_desktop, draw_session)[s.tab](scr, s, h, w)
 
     # message / operation in progress
     if s.busy:
@@ -2767,6 +2874,11 @@ def draw(scr, s):
     elif s.modal:
         draw_modal(scr, s, h, w)
         help_bar(scr, h, (("Enter", "connect"), ("Tab", "show"), ("Esc", "cancel")))
+    elif s.confirm:
+        draw_confirm(scr, s, h, w)
+        help_bar(scr, h, ((G["lr"], "choose"), ("Enter", "accept"), ("Esc", "cancel")))
+    elif s.tab == 4:
+        help_bar(scr, h, (("Tab", "tab"), (G["ud"], "select"), ("Enter", "choose"), ("q", "quit")))
     elif s.tab == 0:
         help_bar(scr, h, (("Tab", "tab"), (G["ud"], "select"), (G["lr"], "adjust"),
                           ("m", "mute"), ("q", "quit")))
@@ -2805,14 +2917,14 @@ def main(scr):
     s.bl, s.vol, s.prof = Backlight(), Volume(), detect_profile()
     s.cpu, s.fan, s.bt, s.wifi = CpuInfo(), Fan(), Bluetooth(), Wifi()
     s.apps = TopApps()
-    s.tab = s.sel = 0
+    s.tab = s.sel = s.ses_sel = 0
     s.view = {t: dict(section=0, idx=[0, 0], key=[None, None]) for t in (1, 2)}
     s.desk = Desktop()
-    s.ntabs = 4 if s.desk.present else 3
+    s.tabs = [t for t in range(len(TABS)) if t != 3 or s.desk.present]
     s.prev = Previews() if s.desk.present else None
     s.picker = s.last_dir = s.note = None
     s.overlay, s.pix, s.painted, s.mon = [], {}, None, None
-    s.modal = s.busy = s.qr = None
+    s.modal = s.busy = s.qr = s.confirm = None
     s.use = InUse()
     s.msg, s.msg_ok, s.msg_until = "", False, 0.0
     s.fan_guard = 0.0
@@ -2836,7 +2948,7 @@ def main(scr):
                 if s.prof:
                     s.prof.read()
                 t_slow = now + 5
-            if s.tab and now >= s.t_net:
+            if s.tab in (1, 2, 3) and now >= s.t_net:
                 start_refresh((s.bt, s.wifi, s.desk)[s.tab - 1])
                 s.t_net = now + (1 if s.tab == 1 and s.bt.scanning else 2)
             if now >= t_use:
@@ -2866,15 +2978,16 @@ def main(scr):
                 keys_qr(s, ch)
             elif s.modal:
                 keys_modal(s, ch)
+            elif s.confirm:
+                keys_confirm(s, ch)
             elif ch in ("q", "Q"):
                 break
-            elif ch in ("\t", curses.KEY_BTAB, *"1234"[:s.ntabs]):
-                if ch == "\t":
-                    s.tab = (s.tab + 1) % s.ntabs
-                elif ch == curses.KEY_BTAB:
-                    s.tab = (s.tab - 1) % s.ntabs
+            elif ch in ("\t", curses.KEY_BTAB, *"12345"[:len(s.tabs)]):
+                if ch in ("\t", curses.KEY_BTAB):
+                    i = s.tabs.index(s.tab) + (1 if ch == "\t" else -1)
+                    s.tab = s.tabs[i % len(s.tabs)]
                 else:
-                    s.tab = int(ch) - 1
+                    s.tab = s.tabs[int(ch) - 1]
                 s.t_net = 0
                 if s.tab in (1, 2):
                     enter_section(s, s.tab)
@@ -2882,6 +2995,8 @@ def main(scr):
                 keys_system(scr, s, ch, h)
             elif s.tab == 3:
                 keys_desktop(scr, s, ch, h)
+            elif s.tab == 4:
+                keys_session(s, ch)
             else:
                 keys_net(scr, s, ch, h)
     finally:
