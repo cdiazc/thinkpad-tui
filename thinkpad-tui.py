@@ -8,12 +8,15 @@ Tabs
   3 Wi-Fi      saved networks and search for new ones   (NetworkManager)
   4 Desktop    wallpaper in labwc; only shown in a graphical session  (swaybg)
   5 Session    log out, power off, reboot and suspend, always asking first  (systemd)
+  6 Storage    connected disks, their used and free space, and their files  (lsblk, udisks2)
 The line under the tabs says which programs are using the microphone or the camera,
 and the battery of the connected Bluetooth devices.
 
 Dependencies:  brightnessctl  wireplumber  bluez  bluez-utils  networkmanager
 Desktop:       swaybg
 Session:       swaylock                → lock the screen before suspending
+Storage:       udisks2                 → open and eject disks that are not mounted
+               xdg-utils               → open files with their usual program
 Optional:      power-profiles-daemon   → CPU profile without sudo
                qrencode                → share a Wi-Fi network as a QR code
                python-pillow (or imagemagick, or ffmpeg)   → preview pictures before choosing
@@ -28,11 +31,12 @@ Fan: thinkpad_acpi ships with fan control disabled. To enable it:
 and reboot. Changing the level asks for sudo. If the CPU reaches 85 °C with a low
 manual level, the panel tries to put the fan back on "auto".
 
-Keys:  Tab / 1 to 5 tab   ↑↓ select   ←→ adjust or section   Enter connect
+Keys:  Tab / 1 to 6 tab   ↑↓ select   ←→ adjust or section   Enter connect
        m mute   p on/off   r search   q quit
        in Wi-Fi: s shares a saved network as a QR code
        in Desktop, choosing a picture: d uses the whole folder, one picture a day
-       in Desktop: v switches the preview between blocks and letters
+       in Desktop and Storage: v switches the preview between blocks and letters
+       in Storage: Enter opens the disk or the file, e ejects the disk
 Environment: BTUI_STEP=5 (step in %)   BTUI_BACKLIGHT=intel_backlight
 """
 
@@ -57,7 +61,7 @@ import time
 STEP = int(os.environ.get("BTUI_STEP", "5"))
 BRIGHT_MIN = 1            # never 0 %: on the L490 that turns the panel off
 FAN_SAFE_TEMP = 85        # °C from which the fan is forced back to auto
-TABS = ("System", "Bluetooth", "Wi-Fi", "Desktop", "Session")
+TABS = ("System", "Bluetooth", "Wi-Fi", "Desktop", "Session", "Storage")
 
 G = dict(full="█", empty="█", empty_nc="░", spark="▁▂▃▄▅▆▇█", sig="▂▄▆█",
          spin="⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏", sel="▶", logo="◆", bolt="↯", dot="·", sep="─",
@@ -1795,6 +1799,7 @@ def keys_modal(s, ch):
 CONF_HOME = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
 APP_DIR = os.path.join(CONF_HOME, "thinkpad-tui")
 IMG_EXT = (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".avif", ".jxl")
+VIEW_EXT = IMG_EXT + (".gif", ".tif", ".tiff")      # also previewed in Storage
 OTHER_BG = ("awww-daemon", "swww-daemon", "hyprpaper", "wpaperd", "mpvpaper", "pcmanfm")
 
 
@@ -2402,7 +2407,8 @@ def pictures_dir():
     return home
 
 
-def list_dir(path, hidden):
+def list_dir(path, hidden, everything=False):
+    """Folders and pictures, or any file. Returns the list and how many are not folders."""
     dirs, files = [], []
     with os.scandir(path) as it:
         for e in it:
@@ -2411,10 +2417,15 @@ def list_dir(path, hidden):
             try:
                 if e.is_dir():
                     dirs.append(dict(name=e.name, path=e.path, dir=True))
-                elif e.name.lower().endswith(IMG_EXT):
+                elif not everything and e.name.lower().endswith(IMG_EXT):
                     files.append(dict(name=e.name, path=e.path, dir=False, size=e.stat().st_size))
+                elif everything:
+                    st = e.stat() if e.is_file() else None      # None: broken link, device, pipe…
+                    files.append(dict(name=e.name, path=e.path, dir=False,
+                                      size=st and st.st_size, time=st and st.st_mtime))
             except OSError:
-                continue
+                if everything:
+                    files.append(dict(name=e.name, path=e.path, dir=False, size=None))
     for l in (dirs, files):
         l.sort(key=lambda d: [int(t) if t.isdigit() else t           # photo2 before photo10
                               for t in re.split(r"([0-9]+)", d["name"].casefold())])
@@ -2422,18 +2433,32 @@ def list_dir(path, hidden):
     return up + dirs + files, len(files)
 
 
-def goto(s, path, select=None):
-    pk = s.picker or dict(hidden=False)
+def is_picture(it):
+    return not it["dir"] and it["size"] is not None and it["name"].lower().endswith(VIEW_EXT)
+
+
+def goto(s, path, select=None, pk=None):
+    """Opens a folder in the wallpaper picker or in pk, the browser of the Storage tab."""
+    browsing = pk is not None
+    if not browsing:
+        pk = s.picker or dict(hidden=False)
     try:
-        items, n = list_dir(path, pk["hidden"])
+        items, n = list_dir(path, pk["hidden"], browsing)
     except OSError as e:
         report(s, f"cannot open {clean(tilde(path))}: {e.strerror}")
         return
+    if browsing and path == "/":            # everywhere else list_dir adds it
+        items.insert(0, dict(name="..", path="/", dir=True))
     sel = next((i for i, d in enumerate(items) if d["path"] == select and d["name"] != ".."), None)
     if sel is None:                         # straight to the first picture, if any
-        sel = next((i for i, d in enumerate(items) if not d["dir"]), 0)
+        sel = next((i for i, d in enumerate(items) if is_picture(d)), None)
+    if sel is None:
+        sel = 1 if browsing and len(items) > 1 else 0
     pk.update(path=path, items=items, n=n, sel=sel)
-    s.picker = pk
+    if browsing:
+        s.browse = pk
+    else:
+        s.picker = pk
 
 
 def open_picker(s):
@@ -2525,10 +2550,27 @@ def draw_picker(scr, s, h, w):
     cur = s.desk.shown(s.mon)[0]
     dest = "" if len(monitors(s)) < 2 else f" for {clean(s.mon)}" if s.mon else " for all"
     draw_header(scr, "Choose picture" + dest, [(where, C("text"))])
-    lw = max(22, min(44, w * 2 // 5))
     n = pk["n"]
     put(scr, 3, 4, f"{n} picture{'' if n == 1 else 's'} here" if n else "no pictures in this folder", C("dim"))
+    lw = draw_files(scr, items, sel, h, w, cur)
+    if not items:
+        return
+    it = items[sel]
+    y0, rows = 5, h - 8
+    px, pw = lw + 2, w - lw - 4
+    if it["dir"]:
+        put(scr, y0, px, ("Enter: up one folder" if it["name"] == ".." else "Enter: open folder")[:pw],
+            C("dim"))
+        if it["name"] != "..":
+            put(scr, y0 + 1, px, "d: a picture a day from it"[:pw], C("dim"))
+    else:
+        used = draw_preview(scr, s, it["path"], y0, px, pw, rows - 2)
+        put(scr, y0 + used + 1, px, f"{it['size'] / 1e6:.1f} MB"[:pw], C("dim"))
 
+
+def draw_files(scr, items, sel, h, w, cur=None):
+    """The list on the left. Returns its width; the preview goes on its right."""
+    lw = max(22, min(44, w * 2 // 5))
     y0, rows = 5, h - 8
     top = max(0, min(sel - rows // 2, len(items) - rows))
     for i, it in enumerate(items[top:top + rows], top):
@@ -2541,18 +2583,7 @@ def draw_picker(scr, s, h, w):
         if it["path"] == cur:
             put(scr, y, 3, G["on"], C("green"))
         put(scr, y, 5, name, attr)
-    if not items:
-        return
-    it = items[sel]
-    px, pw = lw + 2, w - lw - 4
-    if it["dir"]:
-        put(scr, y0, px, ("Enter: up one folder" if it["name"] == ".." else "Enter: open folder")[:pw],
-            C("dim"))
-        if it["name"] != "..":
-            put(scr, y0 + 1, px, "d: a picture a day from it"[:pw], C("dim"))
-    else:
-        used = draw_preview(scr, s, it["path"], y0, px, pw, rows - 2)
-        put(scr, y0 + used + 1, px, f"{it['size'] / 1e6:.1f} MB"[:pw], C("dim"))
+    return lw
 
 
 def keys_desktop(scr, s, ch, h):
@@ -2571,12 +2602,10 @@ def keys_desktop(scr, s, ch, h):
             i = opts.index(s.mon) + (1 if ch in (curses.KEY_RIGHT, "l") else -1)
             s.mon = opts[max(0, min(len(opts) - 1, i))]
         return
-    items, page = pk["items"], max(1, h - 9)
+    items = pk["items"]
     it = items[pk["sel"]] if items else None
-    moves = {curses.KEY_UP: -1, "k": -1, curses.KEY_DOWN: 1, "j": 1, curses.KEY_PPAGE: -page,
-             curses.KEY_NPAGE: page, curses.KEY_HOME: -len(items), curses.KEY_END: len(items)}
-    if ch in moves:
-        pk["sel"] = max(0, min(len(items) - 1, pk["sel"] + moves[ch]))
+    if move_files(pk, ch, h):
+        pass
     elif ch == "\x1b":
         s.picker = None
     elif ch in (curses.KEY_LEFT, "h", curses.KEY_BACKSPACE, "\x7f", "\b"):
@@ -2592,6 +2621,16 @@ def keys_desktop(scr, s, ch, h):
             goto(s, it["path"], pk["path"])
     elif it and enter:
         choose_wallpaper(s, it["path"], clean(it["name"]))
+
+
+def move_files(pk, ch, h):
+    items, page = pk["items"], max(1, h - 9)
+    moves = {curses.KEY_UP: -1, "k": -1, curses.KEY_DOWN: 1, "j": 1, curses.KEY_PPAGE: -page,
+             curses.KEY_NPAGE: page, curses.KEY_HOME: -len(items), curses.KEY_END: len(items)}
+    if ch not in moves:
+        return False
+    pk["sel"] = max(0, min(len(items) - 1, pk["sel"] + moves[ch]))
+    return True
 
 
 def choose_daily(s, folder):
@@ -2761,6 +2800,439 @@ def keys_confirm(s, ch):
             session_action(s, c["action"], c["lock"])
 
 
+# ---------------------------------------------------------------- Storage tab
+
+LSBLK = "NAME,PATH,MAJ:MIN,TYPE,FSTYPE,UUID,LABEL,SIZE,MOUNTPOINTS,RM,TRAN,ROTA,MODEL,PARTTYPE"
+NOT_FILES = ("swap", "LVM2_member", "linux_raid_member", "zfs_member")
+EFI_PART = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+SYSTEM_DIRS = ("/", "/boot", "/boot/efi", "/efi", "/home", "/usr", "/var")
+
+
+def fmt_size(n):
+    """Powers of 1000, like the size printed on the disks."""
+    for unit in ("B", "kB", "MB", "GB", "TB"):
+        if n < 999.5 or unit == "TB":
+            return f"{n:.1f} {unit}" if n < 9.95 and unit != "B" else f"{n:.0f} {unit}"
+        n /= 1000
+
+
+def mounted_at():
+    """Folders where something is mounted right now."""
+    out = set()
+    for line in (read_str("/proc/self/mounts") or "").splitlines():
+        out.add(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), line.split(" ")[1]))
+    return out
+
+
+def disc_inside(majmin):
+    """What udev says about a CD/DVD drive: none, audio or data."""
+    info = read_str(f"/run/udev/data/b{majmin}") or ""
+    if "E:ID_CDROM_MEDIA=1" not in info:
+        return "none"
+    if "E:ID_CDROM_MEDIA_TRACK_COUNT_AUDIO=" in info and "TRACK_COUNT_DATA=" not in info:
+        return "audio"
+    return "data"
+
+
+class Disks:
+    """Everything with files that is connected: one entry per partition, mounted or not."""
+
+    def __init__(self):
+        self.refreshing = self.loaded = False
+        self.items, self.error = [], None
+        self.events, self.ejected = [], {}      # news to tell; when each disk was ejected
+        self.known, self.waiting = None, set()
+        self.lock = threading.Lock()
+
+    def refresh(self):
+        with self.lock:                         # the timer and a task may coincide
+            self._refresh()
+
+    def _refresh(self):
+        p = run("lsblk", "--json", "--bytes", "--output", LSBLK)
+        if ok(p):
+            found = []
+            for disk in json.loads(p.stdout)["blockdevices"]:
+                self._walk(disk, disk, None, found)
+            seen, mounted = set(), {d["uuid"] for d in found if d["mount"] and d["uuid"]}
+            items = []
+            for d in found:
+                # a btrfs over several disks is only one; a RAID hangs from each of its disks
+                if d["dev"] in seen or (not d["mount"] and d["uuid"] in mounted):
+                    continue
+                seen.add(d["dev"])
+                items.append(d)
+            items.sort(key=lambda d: (d["mount"] != "/", d["removable"]))
+            self.items, self.error = items, None
+            self._compare()
+        else:
+            self.error = first_err(p, "lsblk did not answer")
+        self.loaded = True
+
+    def _compare(self):
+        """Notes which disks, cards or discs have come and gone since last time."""
+        now = {}
+        for d in self.items:
+            if d["state"] not in ("no disc", "no card"):
+                k = now.setdefault(d["disk"], dict(name=d["name"], mounted=False, blank=True))
+                k["mounted"] |= bool(d["mount"]) and not d["rom"]
+                k["blank"] &= d["state"] == "no format"
+        if self.known is None:                  # the ones already there are not news
+            self.known = now
+            return
+        for disk in [x for x in now if x not in self.known]:
+            if now[disk]["blank"] and disk not in self.waiting:
+                self.waiting.add(disk)          # just plugged in: its partitions may take a moment
+                del now[disk]
+                continue
+            self.ejected.pop(disk, None)
+            self.events.append((True, f"{now[disk]['name']} connected"))
+        self.waiting &= {d["disk"] for d in self.items} - set(now)
+        for disk, k in self.known.items():
+            if disk in now or time.time() - self.ejected.get(disk, 0) < 15:
+                continue                        # already said that it could be removed
+            self.events.append((False, f"{k['name']} was removed without ejecting: check its latest files")
+                               if k["mounted"] else (True, f"{k['name']} disconnected"))
+        self.known = now
+
+    def _walk(self, node, disk, crypt, found):
+        kids, fs = node.get("children") or [], node["fstype"]
+        mounts = [m for m in node["mountpoints"] or [] if m and m.startswith("/")]
+        if fs == "crypto_LUKS" and kids:
+            crypt = node["path"]
+        for k in kids:
+            self._walk(k, disk, crypt, found)
+        rom, whole = node["type"] == "rom", node is disk
+        if not mounts:
+            if kids or fs in NOT_FILES or node["type"] == "loop" or node["name"].startswith("zram"):
+                return
+            if not (fs or rom or whole) or (node["parttype"] or "").lower() == EFI_PART:
+                return                      # reserved partitions, nothing to see there
+        state = "ready"
+        if not mounts:
+            state = "unmounted"
+            if rom:
+                state = {"none": "no disc", "audio": "audio CD"}.get(disc_inside(node["maj:min"]), state)
+            elif not int(node["size"] or 0):
+                state = "no card"
+            elif fs == "crypto_LUKS":
+                state = "locked"
+            elif not fs:
+                state = "no format"
+        usb, card = disk["tran"] == "usb", disk["name"].startswith("mmcblk")
+        kind = "CD/DVD" if rom else "USB" if usb else "SD card" if card else \
+            "HDD" if disk["rota"] else "SSD"
+        mount = min(mounts, key=len) if mounts else None
+        model = clean((disk["model"] or "").strip())
+        name = clean(node["label"] or "") or ("System" if mount == "/" else None) or \
+            (clean(os.path.basename(mount)) if mount and not usb and not rom else None) or \
+            model or f"{kind} disk"
+        used = free = None
+        total = int(node["size"] or 0)
+        if mount:
+            try:
+                v = os.statvfs(mount)
+                total, free = v.f_blocks * v.f_frsize, v.f_bavail * v.f_frsize
+                used = (v.f_blocks - v.f_bfree) * v.f_frsize
+            except OSError:
+                pass
+        found.append(dict(dev=node["path"], disk=disk["path"], uuid=node["uuid"], name=name, model=model,
+                          kind=kind, mount=mount, mounts=mounts, state=state, rom=rom, crypt=crypt,
+                          removable=bool(usb or rom or card or disk["rm"]),
+                          total=total, used=used, free=free))
+
+
+def disk_index(s):
+    """Position of the selected disk, although others come and go."""
+    items = s.disks.items
+    i = next((i for i, d in enumerate(items) if d["dev"] == s.disk_sel), 0)
+    s.disk_sel = items[i]["dev"] if items else None
+    return i
+
+
+def check_browse(s):
+    """If the disk being browsed is unplugged or unmounted, back to the list."""
+    b = s.browse
+    if b and not (os.path.exists(b["dev"]) and b["root"] in mounted_at()):
+        s.browse = None
+        s.t_disk = 0
+        if s.msg_ok or not s.msg:           # it may already say that it was removed
+            report(s, f"{b['name']} is no longer available", secs=8)
+
+
+def draw_storage(scr, s, h, w):
+    if s.browse:
+        draw_browse(scr, s, s.browse, h, w)
+        return
+    items = s.disks.items
+    n = len(items)
+    disks = len({d["disk"] for d in items})
+    draw_header(scr, "Storage", [(f"{disks} disk{'' if disks == 1 else 's'}", C("dim"))] if n else ())
+    if not n:
+        text = f"{spinner()} reading…" if not s.disks.loaded else s.disks.error or "no disks found"
+        put(scr, 4, 4, text, C("dim"))
+        return
+    sel = disk_index(s)
+    fit = max(1, (h - 6) // 3)              # three rows each
+    top = max(0, min(sel - fit // 2, n - fit))
+    for i, d in enumerate(items[top:top + fit], top):
+        y, on = 4 + 3 * (i - top), i == sel
+        put(scr, y, 2, G["sel"] if on else " ", C("accent") | curses.A_BOLD)
+        kind = d["kind"] + (f" {G['dot']} {d['model']}" if d["model"] not in ("", d["name"]) else "")
+        x = 4 + put(scr, y, 4, d["name"][:w // 2], C("accent" if on else "text") | curses.A_BOLD) + 2
+        x += put(scr, y, x, kind, C("cyan")) + 2
+        if d["mount"]:
+            x += put(scr, y, x, clean(tilde(d["mount"])), C("dim")) + 2
+        if on and can_eject(s, d):
+            put(scr, y, max(x, w - 18), "e: eject safely", C("accent"))
+        draw_space(scr, d, y + 1, w)
+    if top > 0:
+        put(scr, 4, w - 3, "▲" if G["sel"] == "▶" else "^", C("dim"))
+    if top + fit < n:
+        put(scr, 4 + 3 * fit - 2, w - 3, "▼" if G["sel"] == "▶" else "v", C("dim"))
+
+
+def draw_space(scr, d, y, w):
+    if d["used"] is None:
+        size, sep = fmt_size(d["total"]), f" {G['dot']} "
+        text = {"unmounted": f"{size} in total{sep}Enter to see its space and files",
+                "locked": f"{size} in total{sep}encrypted and locked",
+                "no format": f"{size} in total{sep}no format this panel knows",
+                "no disc": "no disc inside", "no card": "no card inside",
+                "audio CD": "audio CD, it has no files"}.get(d["state"], "could not read its space")
+        put(scr, y, 4, text, C("dim"))
+        return
+    text = f" {G['dot']} ".join((f"{fmt_size(d['used'])} used", f"{fmt_size(d['free'])} free",
+                                 f"{fmt_size(d['total'])} total"))
+    usable = d["used"] + d["free"]          # like df: without what is reserved for root
+    pct = 100 * d["used"] / usable if usable else 0
+    x, room = 4, min(30, w - len(text) - 13)
+    if room >= 6:                           # in a narrow window, only the numbers
+        name = "cyan" if d["rom"] else "red" if pct >= 90 else "yellow" if pct >= 75 else "green"
+        bar(scr, y, x, room, pct, None, C(name))
+        x += room + 1
+        x += put(scr, y, x, f"{pct:3.0f}%", C(name) | curses.A_BOLD) + 2
+    put(scr, y, x, text, C("text"))
+
+
+def draw_browse(scr, s, b, h, w):
+    items, sel = b["items"], b["sel"]
+    where, room = clean(b["path"]), w - len(b["name"]) - 9
+    if len(where) > room:
+        where = "…" + where[-max(1, room - 1):]
+    draw_header(scr, b["name"], [(where, C("text"))])
+    dirs = sum(d["dir"] and d["name"] != ".." for d in items)
+    put(scr, 3, 4, f"{dirs} folder{'' if dirs == 1 else 's'}, {b['n']} file{'' if b['n'] == 1 else 's'}",
+        C("dim"))
+    lw = draw_files(scr, items, sel, h, w)
+    it = items[sel]
+    y, px, pw = 5, lw + 2, w - lw - 4
+    if it["dir"]:
+        text = "Enter: open folder" if it["name"] != ".." else \
+            "Enter: back to the disks" if b["path"] == b["root"] else "Enter: up one folder"
+        put(scr, y, px, text[:pw], C("dim"))
+        return
+    if it["size"] is None:
+        put(scr, y, px, "not a file that can be opened"[:pw], C("yellow"))
+        return
+    if is_picture(it):
+        y += draw_preview(scr, s, it["path"], y, px, pw, h - 10) + 1
+    else:
+        name = clean(it["name"])            # whole: the list may have cut it
+        for i in range(0, min(len(name), 3 * pw), pw):
+            put(scr, y, px, name[i:i + pw], C("text") | curses.A_BOLD)
+            y += 1
+        y += 1
+    when = time.strftime("%Y-%m-%d %H:%M", time.localtime(it["time"]))
+    put(scr, y, px, f"{fmt_size(it['size'])} {G['dot']} {when}"[:pw], C("dim"))
+
+
+def keys_storage(s, ch, h):
+    if ch == "v":
+        s.prev.toggle()
+        return
+    enter = ch in ("\n", "\r", curses.KEY_ENTER)
+    b = s.browse
+    if not b:
+        items = s.disks.items
+        if not items:
+            return
+        i = disk_index(s)
+        if ch in (curses.KEY_UP, "k"):
+            s.disk_sel = items[max(0, i - 1)]["dev"]
+        elif ch in (curses.KEY_DOWN, "j"):
+            s.disk_sel = items[min(len(items) - 1, i + 1)]["dev"]
+        elif enter or ch in (curses.KEY_RIGHT, "l"):
+            open_disk(s, items[i])
+        elif ch == "e":
+            eject(s, items[i])
+        elif ch == "r":
+            s.t_disk = 0
+        return
+    it = b["items"][b["sel"]]
+    if ch == "e":
+        d = next((d for d in s.disks.items if d["dev"] == b["dev"]), None)
+        if d and not s.busy:
+            s.browse, s.disk_sel = None, d["dev"]
+            eject(s, d)
+    elif move_files(b, ch, h):
+        pass
+    elif ch == "\x1b":
+        s.browse = None
+    elif ch in (curses.KEY_LEFT, "h", curses.KEY_BACKSPACE, "\x7f", "\b") or (enter and it["name"] == ".."):
+        if b["path"] == b["root"]:
+            s.browse = None
+        else:
+            goto(s, os.path.dirname(b["path"]), b["path"], b)
+    elif ch == ".":
+        b["hidden"] = not b["hidden"]
+        goto(s, b["path"], it["path"], b)
+    elif it["dir"]:
+        if it["name"] != ".." and (enter or ch in (curses.KEY_RIGHT, "l")):
+            goto(s, it["path"], None, b)
+    elif enter:
+        open_file(s, it)
+
+
+def open_disk(s, d):
+    why = {"locked": f"it is encrypted; unlock it first:  udisksctl unlock -b {d['dev']}",
+           "no format": "it has no format this panel knows", "no disc": "there is no disc inside",
+           "no card": "there is no card inside", "audio CD": "an audio CD has no files to show"}
+    if d["state"] in why:
+        report(s, why[d["state"]], secs=8)
+        return
+    if d["state"] == "unmounted" and not shutil.which("udisksctl"):
+        report(s, "to open it:  sudo pacman -S udisks2", secs=8)
+        return
+
+    def work():
+        if d["state"] == "unmounted":
+            p = run("udisksctl", "mount", "-b", d["dev"], "--no-user-interaction", timeout=60)
+            if not ok(p):
+                err = first_err(p, "udisksctl did not answer")
+                if "NotAuthorized" in (p.stderr if p else ""):
+                    s.auth = d              # disks inside the laptop ask for the password
+                    return None
+                if "AlreadyMounted" not in p.stderr if p else True:
+                    return f"could not open it: {err.split(': ')[-1]}"
+        return browse_disk(s, d["dev"])
+    start_task(s, f"Opening {d['name']}…", work)        # in the background: a CD takes its time
+
+
+def browse_disk(s, dev):
+    s.disks.refresh()
+    d = next((d for d in s.disks.items if d["dev"] == dev), None)
+    if not d or not d["mount"]:
+        return "it could not be opened"
+    goto(s, d["mount"], None, dict(hidden=False, root=d["mount"], dev=dev, name=d["name"]))
+    return None
+
+
+def mount_asking(scr, s):
+    """udisksctl asks for the password itself, so the panel steps aside."""
+    d, s.auth = s.auth, None
+    with suspended(scr, f"Opening {d['name']} needs your password."):
+        try:
+            done = subprocess.run(["udisksctl", "mount", "-b", d["dev"]]).returncode == 0
+        except (OSError, KeyboardInterrupt):
+            done = False
+    if done:
+        start_task(s, f"Opening {d['name']}…", lambda: browse_disk(s, d["dev"]))
+    else:
+        report(s, f"{d['name']} was not opened")
+
+
+def open_file(s, it):
+    if it["size"] is None:
+        report(s, "this is not a file that can be opened")
+    elif not has_gui():
+        report(s, "files can only be opened in the graphical session")
+    elif not shutil.which("xdg-open"):
+        report(s, "to open files:  sudo pacman -S xdg-utils", secs=8)
+    else:
+        def work():
+            p = subprocess.Popen(["xdg-open", it["path"]], stdin=subprocess.DEVNULL, start_new_session=True,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:                            # it may last as long as the program it opens
+                code = p.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                threading.Thread(target=p.wait, daemon=True).start()
+                return None
+            return f"no program could open {clean(it['name'])}" if code else None
+        start_task(s, f"Opening {clean(it['name'])}…", work)
+
+
+def can_eject(s, d):
+    """Never the disk the system runs from, even if it is a USB one."""
+    return d["removable"] and d["state"] != "no card" and not any(
+        m in SYSTEM_DIRS for x in s.disks.items if x["disk"] == d["disk"] for m in x["mounts"])
+
+
+def users_of(mounts):
+    """Names of this user's programs with something open in those folders."""
+    def inside(path):
+        return any(path == m or path.startswith(m.rstrip("/") + "/") for m in mounts)
+    names = []
+    for pid, name, _ in my_procs():
+        paths = []
+        for link in (f"/proc/{pid}/cwd", *glob.glob(f"/proc/{pid}/fd/*")):
+            with contextlib.suppress(OSError):
+                paths.append(os.readlink(link))
+        with contextlib.suppress(OSError), open(f"/proc/{pid}/maps", errors="replace") as f:
+            paths += [p[5].rstrip("\n") for p in (line.split(None, 5) for line in f) if len(p) == 6]
+        if any(map(inside, paths)):
+            names.append(clean(name.lstrip("-")))       # login shells are called "-bash"
+    return sorted(set(names))
+
+
+def eject(s, d):
+    """Unmounts everything on that disk, which saves what was pending, and turns it off if USB."""
+    parts = [x for x in s.disks.items if x["disk"] == d["disk"]]
+    if not can_eject(s, d):
+        report(s, "there is no card inside" if d["state"] == "no card" else
+               "this disk is part of the laptop: it cannot be ejected")
+        return
+    if not d["rom"] and not shutil.which("udisksctl"):
+        report(s, "to eject it:  sudo pacman -S udisks2", secs=8)
+        return
+
+    def failed(p):
+        s.disks.ejected.pop(d["disk"], None)
+        return f"not ejected: {first_err(p, 'it did not answer').split(': ')[-1]}"
+
+    def work():
+        s.disks.ejected[d["disk"]] = time.time() + 120      # unmounting may be slow
+        for x in parts:
+            for _ in x["mounts"]:
+                p = run("udisksctl", "unmount", "-b", x["dev"], "--no-user-interaction", timeout=120)
+                if p and p.returncode and re.search("DeviceBusy|busy", p.stderr):
+                    failed(p)
+                    who = users_of(x["mounts"])
+                    more = f" and {len(who) - 3} more" if len(who) > 3 else ""
+                    return f"not ejected, in use by: {', '.join(who[:3])}{more}" if who else \
+                        "not ejected: a program is using it"
+                if not ok(p):
+                    return failed(p)
+            if x["crypt"]:
+                p = run("udisksctl", "lock", "-b", x["crypt"], "--no-user-interaction", timeout=30)
+                if not ok(p):
+                    return failed(p)
+        text = f"{d['name']}: you can remove it now"
+        if d["rom"]:
+            p = run("eject", d["dev"], timeout=30)
+            if not ok(p):
+                return failed(p)
+            text = "disc ejected"
+        elif d["kind"] == "USB":
+            p = run("udisksctl", "power-off", "-b", d["disk"], "--no-user-interaction", timeout=30)
+            if not ok(p):                   # everything is saved: only the power stays on
+                text += " (it could not be turned off)"
+        s.disks.ejected[d["disk"]] = time.time()
+        s.disks.events.append((True, text))
+        return None
+    start_task(s, f"Ejecting {d['name']}, do not remove it yet…", work, s.disks.refresh)
+
+
 # ---------------------------------------------------------------- tasks and messages
 
 class State:
@@ -2834,10 +3306,10 @@ def fan_guard(s):
 
 
 @contextlib.contextmanager
-def suspended(scr):
+def suspended(scr, why="This action needs root permissions (sudo)."):
     curses.def_prog_mode()
     curses.endwin()
-    print("\n  This action needs root permissions (sudo).\n", flush=True)
+    print(f"\n  {why}\n", flush=True)
     try:
         yield
     finally:
@@ -2899,7 +3371,7 @@ def draw(scr, s):
         draw_qr(scr, s, h, w)
     else:
         draw_notices(scr, s, w)
-        (draw_system, draw_bt, draw_wifi, draw_desktop, draw_session)[s.tab](scr, s, h, w)
+        (draw_system, draw_bt, draw_wifi, draw_desktop, draw_session, draw_storage)[s.tab](scr, s, h, w)
 
     # message / operation in progress
     if s.busy:
@@ -2918,6 +3390,12 @@ def draw(scr, s):
         help_bar(scr, h, ((G["lr"], "choose"), ("Enter", "accept"), ("Esc", "cancel")))
     elif s.tab == 4:
         help_bar(scr, h, (("Tab", "tab"), (G["ud"], "select"), ("Enter", "choose"), ("q", "quit")))
+    elif s.tab == 5 and s.browse:
+        help_bar(scr, h, ((G["ud"], "select"), ("Enter", "open"), (G["lr"][0], "up"),
+                          ("v", "view"), (".", "hidden"), ("e", "eject"), ("Esc", "disks")))
+    elif s.tab == 5:
+        help_bar(scr, h, (("Tab", "tab"), (G["ud"], "select"), ("Enter", "open"), ("e", "eject"),
+                          ("q", "quit")))
     elif s.tab == 0:
         help_bar(scr, h, (("Tab", "tab"), (G["ud"], "select"), (G["lr"], "adjust"),
                           ("m", "mute"), ("q", "quit")))
@@ -2960,7 +3438,8 @@ def main(scr):
     s.view = {t: dict(section=0, idx=[0, 0], key=[None, None]) for t in (1, 2)}
     s.desk = Desktop()
     s.tabs = [t for t in range(len(TABS)) if t != 3 or s.desk.present]
-    s.prev = Previews() if s.desk.present else None
+    s.prev, s.disks = Previews(), Disks()
+    s.disk_sel = s.browse = s.auth = None
     s.picker = s.last_dir = s.note = None
     s.overlay, s.pix, s.painted, s.mon = [], {}, None, None
     s.modal = s.busy = s.qr = s.confirm = None
@@ -2972,7 +3451,7 @@ def main(scr):
         s.prof.read()
     t_fast = time.time() + 1
     t_slow = t_fast + 4
-    s.t_net = t_use = t_bt = 0.0
+    s.t_net = s.t_disk = t_use = t_bt = 0.0
 
     try:
         while True:
@@ -2990,6 +3469,12 @@ def main(scr):
             if s.tab in (1, 2, 3) and now >= s.t_net:
                 start_refresh((s.bt, s.wifi, s.desk)[s.tab - 1])
                 s.t_net = now + (1 if s.tab == 1 and s.bt.scanning else 2)
+            if now >= s.t_disk:                 # in every tab, to tell when one is connected
+                start_refresh(s.disks)
+                s.t_disk = now + 2
+            while s.disks.events:
+                good, text = s.disks.events.pop(0)
+                report(s, None if good else text, text, secs=10)
             if now >= t_use:
                 start_refresh(s.use)
                 t_use = now + InUse.EVERY
@@ -3001,10 +3486,15 @@ def main(scr):
             if s.msg and now > s.msg_until:
                 s.msg = ""
 
+            if s.auth and not s.busy:
+                mount_asking(scr, s)
+            check_browse(s)
+
             draw(scr, s)
             animating = s.busy or s.bt.scanning or s.wifi.scanning or \
                 (s.tab == 1 and s.bt.powered is None) or (s.tab == 2 and s.wifi.enabled is None) or \
-                (s.tab == 3 and (s.prev.loading or not s.desk.loaded))
+                (s.tab == 3 and (s.prev.loading or not s.desk.loaded)) or \
+                (s.tab == 5 and (s.prev.loading or not s.disks.loaded))
             scr.timeout(100 if animating else 500)
             try:
                 ch = scr.get_wch()
@@ -3021,7 +3511,7 @@ def main(scr):
                 keys_confirm(s, ch)
             elif ch in ("q", "Q"):
                 break
-            elif ch in ("\t", curses.KEY_BTAB, *"12345"[:len(s.tabs)]):
+            elif ch in ("\t", curses.KEY_BTAB, *"123456"[:len(s.tabs)]):
                 if ch in ("\t", curses.KEY_BTAB):
                     i = s.tabs.index(s.tab) + (1 if ch == "\t" else -1)
                     s.tab = s.tabs[i % len(s.tabs)]
@@ -3036,6 +3526,8 @@ def main(scr):
                 keys_desktop(scr, s, ch, h)
             elif s.tab == 4:
                 keys_session(s, ch)
+            elif s.tab == 5:
+                keys_storage(s, ch, h)
             else:
                 keys_net(scr, s, ch, h)
     finally:
